@@ -1,0 +1,16 @@
+# secrets — never commit
+.env
+tokens.env
+*.env
+
+# runtime data
+chat.db
+chat.db-*
+data/
+
+# python
+__pycache__/
+*.pyc
+
+# misc
+.DS_Store

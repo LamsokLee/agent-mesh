@@ -1,0 +1,12 @@
+services:
+  agent-chat:
+    build: .
+    container_name: agent-chat-platform
+    restart: unless-stopped
+    environment:
+      ACP_ADMIN_TOKEN: "${ACP_ADMIN_TOKEN:?set a long random admin token}"
+      ACP_AGENT_CAP: "0"
+    ports:
+      - "8790:8790"
+    volumes:
+      - ./data:/data
