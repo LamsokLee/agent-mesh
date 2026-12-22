@@ -290,6 +290,15 @@ def conv_view(c, conv, me_id):
     }
 
 
+def sort_conv_views(views):
+    """Most recent activity first: by last message time, falling back to the
+    conversation's creation time; creation time breaks ties (newest first)."""
+    return sorted(views,
+                  key=lambda v: (v["last_message"]["ts"] if v["last_message"] else v["created_at"],
+                                 v["created_at"]),
+                  reverse=True)
+
+
 def advance_cursor(c, me_id, conv_id, seq):
     c.execute("INSERT INTO cursors(participant_id,conversation_id,last_read_seq) VALUES(?,?,?)"
               " ON CONFLICT(participant_id,conversation_id) DO UPDATE SET last_read_seq=MAX(last_read_seq, excluded.last_read_seq)",
@@ -336,7 +345,7 @@ def mcp_call(c, me, name, args):
     if name == "my_conversations":
         rows = c.execute("SELECT * FROM conversations WHERE participant_a=? OR participant_b=? ORDER BY created_at",
                          (me["id"], me["id"])).fetchall()
-        return {"conversations": [conv_view(c, r, me["id"]) for r in rows]}
+        return {"conversations": sort_conv_views([conv_view(c, r, me["id"]) for r in rows])}
     if name == "dm_open":
         conv, created = get_or_create_dm(c, me["id"], args.get("with", ""), args.get("topic"))
         out = {"conversation": conv_view(c, conv, me["id"]), "created": created}
@@ -746,7 +755,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/v1/conversations":
             rows = c.execute("SELECT * FROM conversations WHERE participant_a=? OR participant_b=? ORDER BY created_at",
                              (me["id"], me["id"])).fetchall()
-            return self._send(200, {"conversations": [conv_view(c, r, me["id"]) for r in rows]})
+            return self._send(200, {"conversations": sort_conv_views([conv_view(c, r, me["id"]) for r in rows])})
         if u.path == "/v1/sync":
             wait = min(int(q.get("wait", 0)), 50)
             after = int(q["after_global_seq"]) if "after_global_seq" in q else None

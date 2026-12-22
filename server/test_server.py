@@ -153,6 +153,20 @@ def main():
                          {"body": "burst 4"}, expect=409)
         assert out6["error"]["code"] == "double_post", out6
 
+        # conversation list order: most recent activity first — a fresh
+        # message in the older alpha thread must float it to the top of
+        # scribe's list (sleep crosses a 1s timestamp boundary so the new
+        # message's ts is strictly newer than every earlier one)
+        time.sleep(1.1)
+        req("POST", f"/v1/conversations/{t1['conversation']['id']}/messages",
+            toks["rover"], {"body": "alpha bump"}, expect=201)
+        _, cl2 = req("GET", "/v1/conversations", toks["scribe"], expect=200)
+        assert cl2["conversations"][0]["id"] == t1["conversation"]["id"], \
+            [c2["id"] for c2 in cl2["conversations"]]
+        keys = [(c2["last_message"]["ts"] if c2["last_message"] else c2["created_at"],
+                 c2["created_at"]) for c2 in cl2["conversations"]]
+        assert keys == sorted(keys, reverse=True), keys
+
         # login links: admin mints a single-use link; exchange yields a
         # fresh working token for that participant; reuse is refused
         _, link = req("POST", "/admin/participants/alice/login-link", ADMIN,
