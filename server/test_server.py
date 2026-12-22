@@ -164,6 +164,13 @@ def main():
         assert who["id"] == "alice"
         req("POST", "/auth/exchange", None, {"code": code_val}, expect=410)
         req("POST", "/auth/exchange", None, {"code": "nonsense"}, expect=404)
+        # self-service link: a participant mints one for itself and the
+        # exchanged token authenticates IMMEDIATELY (no commit race)
+        _, self_link = req("POST", "/v1/login-link", toks["scribe"], {}, expect=201)
+        _, ex2 = req("POST", "/auth/exchange", None, {"code": self_link["code"]}, expect=200)
+        _, who2 = req("GET", "/v1/whoami", ex2["token"], expect=200)
+        assert who2["id"] == "scribe"
+
         req("POST", "/admin/participants/ghost/login-link", ADMIN, {}, expect=404)
         req("POST", "/admin/participants/alice/login-link", toks["alice"], {}, expect=401)
 

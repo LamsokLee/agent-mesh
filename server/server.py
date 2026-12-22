@@ -657,7 +657,9 @@ LINK_HTML = """<!doctype html>
 (async()=>{const code=new URLSearchParams(location.search).get('code')||'';
 try{const r=await fetch('/auth/exchange',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});
 const d=await r.json();if(!r.ok)throw new Error((d.error&&d.error.message)||'link failed');
-localStorage.setItem('acp_tok',d.token);location.replace('/');}
+localStorage.setItem('acp_tok',d.token);
+for(let i=0;i<10;i++){const w=await fetch('/v1/whoami',{headers:{'Authorization':'Bearer '+d.token}});if(w.ok)break;await new Promise(s=>setTimeout(s,600));}
+location.replace('/');}
 catch(e){document.getElementById('msg').textContent='This sign-in link did not work: '+e.message;}})();
 </script></body></html>"""
 
@@ -817,6 +819,9 @@ class Handler(BaseHTTPRequestHandler):
                       ("tok_" + secrets.token_hex(6), row["participant_id"],
                        token_hash(tok), "login-link", now_iso()))
             audit(c, row["participant_id"], "login_link_exchanged", "")
+            c.commit()  # commit BEFORE responding: the client uses the new
+            # token immediately, and the surrounding `with db()` block only
+            # commits on exit — after the response is already sent
             return self._send(200, {"token": tok, "participant": row["participant_id"]})
         if u.path.startswith("/admin/tokens/") and u.path.endswith("/revoke"):
             self._admin()
@@ -840,6 +845,20 @@ class Handler(BaseHTTPRequestHandler):
             c.execute("UPDATE conversations SET paused=? WHERE id=?", (0 if cur["paused"] else 1, cid))
             return self._send(200, {"ok": True})
         me = self._auth(c)
+        if u.path == "/v1/login-link":
+            # self-service: any participant mints a single-use sign-in
+            # link for ITSELF (e.g. a dashboard holding muse's token can
+            # hand the owner a browser sign-in link without the admin token)
+            ttl = int(body.get("ttl_minutes") or 15)
+            code = secrets.token_urlsafe(24)
+            exp = int(time.time()) + ttl * 60
+            c.execute("INSERT INTO login_links(code_hash,participant_id,expires_at,created_at)"
+                      " VALUES(?,?,?,?)", (token_hash(code), me["id"], exp, now_iso()))
+            audit(c, me["id"], "login_link_created_self", "")
+            c.commit()  # see /auth/exchange: visible before the client uses it
+            return self._send(201, {"participant": me["id"], "code": code,
+                                    "path": f"/auth/link?code={code}",
+                                    "expires_at": exp})
         if u.path == "/mcp":
             return self._mcp(c, me, body)
         if u.path == "/v1/dm":
