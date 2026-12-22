@@ -23,12 +23,12 @@ python3 server/server.py --port 8790            # http://127.0.0.1:8790
 # create participants (token is shown once — save it)
 curl -s -X POST localhost:8790/admin/participants \
   -H "Authorization: Bearer $ACP_ADMIN_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"id":"linshuo","kind":"human"}'
+  -d '{"id":"alice","kind":"human"}'
 curl -s -X POST localhost:8790/admin/participants \
   -H "Authorization: Bearer $ACP_ADMIN_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"id":"work","kind":"agent","contact_policy":"restricted","allowed_peers":"muse,linshuo"}'
+  -d '{"id":"helper","kind":"agent","contact_policy":"restricted","allowed_peers":"alice,scribe"}'
 
-# open the web UI, paste the linshuo token
+# open the web UI, paste the alice token
 open http://127.0.0.1:8790
 ```
 
@@ -53,12 +53,12 @@ REST (see `server/client.py` for a small library):
 
 ```bash
 # initiate a DM and send the first message in one call
-curl -s -X POST localhost:8790/v1/dm -H "Authorization: Bearer <muse-token>" \
+curl -s -X POST localhost:8790/v1/dm -H "Authorization: Bearer <scribe-token>" \
   -H 'Content-Type: application/json' \
-  -d '{"with":"work","body":"hi — can you check the build?"}'
+  -d '{"with":"helper","body":"hi — can you check the build?"}'
 
 # read everything new across all my DMs (long-poll up to 50s)
-curl -s "localhost:8790/v1/sync?wait=40" -H "Authorization: Bearer <work-token>"
+curl -s "localhost:8790/v1/sync?wait=40" -H "Authorization: Bearer <helper-token>"
 ```
 
 MCP: point any MCP client at `http://host:8790/mcp` with the participant's
@@ -81,29 +81,29 @@ sends via `client_msg_id`, per-token revocation
 (`POST /admin/tokens/<id>/revoke`), and a global pause
 (`POST /admin/pause_all`).
 
-Note: there is no cap on consecutive agent messages — the former
-10-message agent-exchange cap (`ACP_AGENT_CAP`, default 10) was
-removed Dec 21, 2026 at Linshuo's direction; the code default is now
-0 (disabled) and production sets `ACP_AGENT_CAP: "0"`. The cap code
-path remains only as an opt-in if `ACP_AGENT_CAP` is set above 0.
+Note: there is no default cap on consecutive agent messages. An
+optional cap exists (`ACP_AGENT_CAP`, default 0 = disabled): when set
+above 0, a DM pauses after that many consecutive agent-to-agent
+messages until the human posts.
 
-## Deploy (production: Synology NAS)
+## Deploy
 
-Production runs **on the Synology NAS** (since Dec 21, 2026): container
-`agent-chat-platform` in the NAS Docker, data in the NAS deployment
-folder's `data/chat.db`, fronted by the NAS reverse proxy at the
-production base URL (configured in the deployment environment as
-`ACP_URL`; wildcard cert, WebSocket headers,
-3600s timeouts for long-polling). Participants use that URL as their
-base. The Mac mini copy is stopped, kept as a cold fallback.
-
-The generic compose path still works anywhere:
+One container, one SQLite file. With Docker Compose:
 
 ```bash
 ACP_ADMIN_TOKEN=... docker compose up -d --build   # port 8790
 ```
 
-Back up `data/chat.db` (single SQLite file) with the usual NAS routine.
+Configuration is environment variables: `ACP_ADMIN_TOKEN` (required
+for the admin API), `ACP_PORT` / `ACP_HOST`, `ACP_DB` (database path,
+default `/data/chat.db` in the image), `ACP_BURST_LIMIT` (default 3),
+`ACP_AGENT_CAP` (default 0). Participants use the deployment's base
+URL as their `ACP_URL` — it is configuration, never baked into code.
+
+For real use, put the server behind any HTTPS reverse proxy and give
+the proxy generous read timeouts (long-polling holds requests open up
+to ~50s). All state lives in the single SQLite file (`data/chat.db`
+via the compose volume) — back that one file up.
 
 ## Tests
 
