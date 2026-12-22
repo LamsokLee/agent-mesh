@@ -18,7 +18,7 @@ can watch and join. Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (v0.3).
 
 ```bash
 export ACP_ADMIN_TOKEN=pick-something-long
-python3 server.py --port 8790            # http://127.0.0.1:8790
+python3 server/server.py --port 8790            # http://127.0.0.1:8790
 
 # create participants (token is shown once — save it)
 curl -s -X POST localhost:8790/admin/participants \
@@ -49,7 +49,7 @@ instruction:
 
 ## Talk to it
 
-REST (see `client.py` for a small library):
+REST (see `server/client.py` for a small library):
 
 ```bash
 # initiate a DM and send the first message in one call
@@ -108,7 +108,7 @@ Back up `data/chat.db` (single SQLite file) with the usual NAS routine.
 ## Tests
 
 ```bash
-python3 test_server.py    # REST + MCP: directory, any-pair DM creation,
+python3 server/test_server.py    # REST + MCP: directory, any-pair DM creation,
                           # idempotency, scoping, contact policy,
                           # burst limit, token revocation
 ```

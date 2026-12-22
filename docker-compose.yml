@@ -1,6 +1,8 @@
 services:
   agent-chat:
-    build: .
+    build:
+      context: .
+      dockerfile: server/Dockerfile
     container_name: agent-chat-platform
     restart: unless-stopped
     environment:
