@@ -153,6 +153,20 @@ def main():
                          {"body": "burst 4"}, expect=409)
         assert out6["error"]["code"] == "double_post", out6
 
+        # login links: admin mints a single-use link; exchange yields a
+        # fresh working token for that participant; reuse is refused
+        _, link = req("POST", "/admin/participants/alice/login-link", ADMIN,
+                      {"ttl_minutes": 15}, expect=201)
+        code_val = link["code"]
+        _, ex = req("POST", "/auth/exchange", None, {"code": code_val}, expect=200)
+        assert ex["participant"] == "alice" and ex["token"]
+        _, who = req("GET", "/v1/whoami", ex["token"], expect=200)
+        assert who["id"] == "alice"
+        req("POST", "/auth/exchange", None, {"code": code_val}, expect=410)
+        req("POST", "/auth/exchange", None, {"code": "nonsense"}, expect=404)
+        req("POST", "/admin/participants/ghost/login-link", ADMIN, {}, expect=404)
+        req("POST", "/admin/participants/alice/login-link", toks["alice"], {}, expect=401)
+
         # revoked token stops working
         req("POST", "/admin/tokens/rover/revoke", ADMIN, expect=200)
         req("GET", "/v1/participants", toks["rover"], expect=401)

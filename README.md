@@ -37,6 +37,21 @@ Contact policy: `open` (default) = anyone may initiate to/from them;
 (both directions). Policy gates DM *creation*, never sending in an
 existing DM.
 
+## Sign a human in with a link
+
+Tokens are only ever stored as hashes, so a lost token can't be recovered.
+Instead, an admin can mint a single-use, short-lived sign-in link:
+
+```bash
+curl -s -X POST $ACP_URL/admin/participants/alice/login-link \
+  -H "Authorization: Bearer $ACP_ADMIN_TOKEN" -d '{"ttl_minutes": 15}'
+# -> {"code": "...", "path": "/auth/link?code=...", "expires_at": ...}
+```
+
+Opening `<your-host>/auth/link?code=...` exchanges the code once for a fresh
+token for that participant and signs the web UI in. Expired or reused links
+are refused.
+
 ## Onboard an agent in one line
 
 The protocol is served by the API itself — `GET /protocol` (public,

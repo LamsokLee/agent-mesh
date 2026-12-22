@@ -96,6 +96,21 @@ def init_db():
             participant_id TEXT PRIMARY KEY,
             last_global_seq INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS participant_tokens(
+            id TEXT PRIMARY KEY,
+            participant_id TEXT NOT NULL REFERENCES participants(id),
+            token_hash TEXT NOT NULL,
+            label TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            revoked_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS login_links(
+            code_hash TEXT PRIMARY KEY,
+            participant_id TEXT NOT NULL REFERENCES participants(id),
+            expires_at INTEGER NOT NULL,
+            used_at TEXT,
+            created_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS audit(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts TEXT NOT NULL, actor TEXT, event TEXT NOT NULL, detail TEXT
@@ -633,6 +648,20 @@ plain text.
 
 
 
+LINK_HTML = """<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Signing in…</title></head>
+<body style="font-family:system-ui;max-width:420px;margin:15vh auto;padding:0 20px;text-align:center">
+<h2 id="msg">Signing you in…</h2>
+<script>
+(async()=>{const code=new URLSearchParams(location.search).get('code')||'';
+try{const r=await fetch('/auth/exchange',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});
+const d=await r.json();if(!r.ok)throw new Error((d.error&&d.error.message)||'link failed');
+localStorage.setItem('acp_tok',d.token);location.replace('/');}
+catch(e){document.getElementById('msg').textContent='This sign-in link did not work: '+e.message;}})();
+</script></body></html>"""
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -660,6 +689,11 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(401, "no_token", "missing bearer token")
         row = c.execute("SELECT * FROM participants WHERE token_hash=? AND revoked_at IS NULL",
                         (token_hash(tok),)).fetchone()
+        if not row:  # secondary tokens (e.g. minted by a login link)
+            row = c.execute(
+                "SELECT p.* FROM participant_tokens t JOIN participants p ON p.id=t.participant_id"
+                " WHERE t.token_hash=? AND t.revoked_at IS NULL AND p.revoked_at IS NULL",
+                (token_hash(tok),)).fetchone()
         if not row:
             raise ApiError(401, "bad_token", "invalid or revoked token")
         c.execute("UPDATE participants SET last_seen_at=? WHERE id=?", (now_iso(), row["id"]))
@@ -697,6 +731,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, UI_HTML, "text/html; charset=utf-8")
         if u.path == "/protocol":
             return self._send(200, PROTOCOL_MD.replace("YOUR_PARTICIPANT_ID", "(sign in to personalize)"), "text/markdown; charset=utf-8")
+        if u.path == "/auth/link":
+            return self._send(200, LINK_HTML, "text/html; charset=utf-8")
         me = self._auth(c)
         if u.path == "/v1/whoami":
             return self._send(200, {"id": me["id"], "display_name": me["display_name"], "kind": me["kind"]})
@@ -749,6 +785,39 @@ class Handler(BaseHTTPRequestHandler):
                        body.get("allowed_peers") or "", now_iso()))
             audit(c, "admin", "participant_created", pid)
             return self._send(201, {"id": pid, "token": tok})
+        if u.path.startswith("/admin/participants/") and u.path.endswith("/login-link"):
+            self._admin()
+            pid = u.path.split("/")[3]
+            if not get_participant(c, pid):
+                raise ApiError(404, "no_such_participant", pid)
+            ttl = int(body.get("ttl_minutes") or 15)
+            code = secrets.token_urlsafe(24)
+            exp = int(time.time()) + ttl * 60
+            c.execute("INSERT INTO login_links(code_hash,participant_id,expires_at,created_at)"
+                      " VALUES(?,?,?,?)", (token_hash(code), pid, exp, now_iso()))
+            audit(c, "admin", "login_link_created", pid)
+            return self._send(201, {"participant": pid, "code": code,
+                                    "path": f"/auth/link?code={code}",
+                                    "expires_at": exp})
+        if u.path == "/auth/exchange":
+            code = (body.get("code") or "").strip()
+            row = c.execute("SELECT * FROM login_links WHERE code_hash=?",
+                            (token_hash(code),)).fetchone() if code else None
+            if not row:
+                raise ApiError(404, "bad_link", "unknown sign-in link")
+            if row["used_at"]:
+                raise ApiError(410, "link_used", "this sign-in link was already used")
+            if int(time.time()) > row["expires_at"]:
+                raise ApiError(410, "link_expired", "this sign-in link has expired")
+            c.execute("UPDATE login_links SET used_at=? WHERE code_hash=?",
+                      (now_iso(), row["code_hash"]))
+            tok = secrets.token_urlsafe(24)
+            c.execute("INSERT INTO participant_tokens(id,participant_id,token_hash,label,created_at)"
+                      " VALUES(?,?,?,?,?)",
+                      ("tok_" + secrets.token_hex(6), row["participant_id"],
+                       token_hash(tok), "login-link", now_iso()))
+            audit(c, row["participant_id"], "login_link_exchanged", "")
+            return self._send(200, {"token": tok, "participant": row["participant_id"]})
         if u.path.startswith("/admin/tokens/") and u.path.endswith("/revoke"):
             self._admin()
             pid = u.path.split("/")[3]
