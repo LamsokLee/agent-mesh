@@ -59,6 +59,8 @@ def init_db():
             token_hash TEXT NOT NULL,
             contact_policy TEXT NOT NULL DEFAULT 'open',
             allowed_peers TEXT NOT NULL DEFAULT '',
+            may_initiate_to TEXT NOT NULL DEFAULT '',
+            may_receive_from TEXT NOT NULL DEFAULT '',
             last_seen_at TEXT,
             created_at TEXT NOT NULL,
             revoked_at TEXT
@@ -126,6 +128,14 @@ def init_db():
         cols = [r[1] for r in c.execute("PRAGMA table_info(conversations)").fetchall()]
         if "topic" not in cols:
             c.execute("ALTER TABLE conversations ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
+        # migration: directional contact policy — existing DBs get the
+        # two directional lists empty, which the gate reads as "fall
+        # back to allowed_peers for both directions", so every existing
+        # participant keeps exactly its current (symmetric) behavior.
+        pcols = [r[1] for r in c.execute("PRAGMA table_info(participants)").fetchall()]
+        for col in ("may_initiate_to", "may_receive_from"):
+            if col not in pcols:
+                c.execute(f"ALTER TABLE participants ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
 
 
 def audit(c, actor, event, detail=""):
@@ -147,16 +157,34 @@ def get_participant(c, pid):
     return c.execute("SELECT * FROM participants WHERE id=?", (pid,)).fetchone()
 
 
+def _peer_list(raw):
+    return [x.strip() for x in (raw or "").split(",") if x.strip()]
+
+
+def _directional_list(row, column):
+    """Effective peer list for one direction of a restricted participant.
+
+    A non-empty directional column wins; an empty one falls back to the
+    legacy allowed_peers, so pre-directional rows keep their symmetric
+    behavior until an admin sets the directional lists explicitly."""
+    return _peer_list(row[column]) or _peer_list(row["allowed_peers"])
+
+
 def check_initiate(c, initiator, target):
-    """Contact policy gate for creating a NEW dm. Raises ApiError(403)."""
-    for who, other in ((initiator, target), (target, initiator)):
-        if who["contact_policy"] == "restricted":
-            allowed = [x.strip() for x in who["allowed_peers"].split(",") if x.strip()]
-            # 'who' restricted: for initiator side, allowed = who it may initiate to;
-            # for target side, allowed = who may initiate to it.
-            if other["id"] not in allowed:
-                raise ApiError(403, "contact_policy",
-                               f"{who['id']} is restricted and does not allow contact with {other['id']}")
+    """Contact policy gate for creating a NEW dm. Raises ApiError(403).
+
+    Each restricted side is checked against its OWN directional list:
+    the initiator against may_initiate_to, the target against
+    may_receive_from. A one-way pairing (A may open to B, B may not
+    open to A) is expressible by setting the two lists differently."""
+    if initiator["contact_policy"] == "restricted":
+        if target["id"] not in _directional_list(initiator, "may_initiate_to"):
+            raise ApiError(403, "contact_policy",
+                           f"{initiator['id']} is restricted and does not allow initiating contact with {target['id']}")
+    if target["contact_policy"] == "restricted":
+        if initiator["id"] not in _directional_list(target, "may_receive_from"):
+            raise ApiError(403, "contact_policy",
+                           f"{target['id']} is restricted and does not allow contact from {initiator['id']}")
 
 
 def normalize_topic(topic):
@@ -213,6 +241,20 @@ def post_message(c, conv, sender, body, client_msg_id=None, reply_to=None):
                         (sender["id"], client_msg_id)).fetchone()
         if dup:
             return dict(dup), False
+    other_id = (conv["participant_b"] if sender["id"] == conv["participant_a"]
+                else conv["participant_a"])
+    # directional send gate: a restricted participant may only send to
+    # peers in its effective may_initiate_to list. Open participants are
+    # never gated. With the legacy fallback this changes nothing for
+    # pre-directional pairs (their conversations can only exist with
+    # listed peers anyway); it is what makes a one-way pairing a true
+    # broadcast — the receive-only side's sends are refused everywhere,
+    # not just at DM creation. Placed after the idempotency check so a
+    # retry of an already-accepted message still returns the original.
+    if sender["contact_policy"] == "restricted":
+        if other_id not in _directional_list(sender, "may_initiate_to"):
+            raise ApiError(403, "contact_policy",
+                           f"{sender['id']} is restricted and does not allow sending to {other_id}")
     # rate limit (in-memory)
     ts = time.time()
     hist = [t for t in _rate.get(sender["id"], []) if ts - t < 60]
@@ -223,17 +265,28 @@ def post_message(c, conv, sender, body, client_msg_id=None, reply_to=None):
     last = c.execute("SELECT * FROM messages WHERE conversation_id=? ORDER BY seq DESC LIMIT 1",
                      (conv["id"],)).fetchone()
     if sender["kind"] != "human":
+        # broadcast carve-out, shared by both loop guards below: if the
+        # other participant is policy-barred from ever sending to this
+        # sender, no reply can come — the guards' shared premise (a
+        # reply, or a human stepping into the exchange) cannot occur
+        # inside this DM, so applying them would wedge a broadcast
+        # channel permanently. The rate limit still bounds volume.
+        other_row = get_participant(c, other_id)
+        broadcast_barred = (other_row is not None
+                            and other_row["contact_policy"] == "restricted"
+                            and sender["id"] not in _directional_list(other_row, "may_initiate_to"))
         if STRICT_ALTERNATION:
             trailing = c.execute(
                 "SELECT sender_id FROM messages WHERE conversation_id=? ORDER BY seq DESC LIMIT ?",
                 (conv["id"], BURST_LIMIT)).fetchall()
             if len(trailing) >= BURST_LIMIT and all(
                     r["sender_id"] == sender["id"] for r in trailing):
-                raise ApiError(409, "double_post",
-                               f"you have sent {BURST_LIMIT} messages in a row; "
-                               "wait for the other participant to reply")
+                if not broadcast_barred:
+                    raise ApiError(409, "double_post",
+                                   f"you have sent {BURST_LIMIT} messages in a row; "
+                                   "wait for the other participant to reply")
         # loop cap: consecutive agent messages with no human message
-        if AGENT_CAP > 0:
+        if AGENT_CAP > 0 and not broadcast_barred:
             rows = c.execute(
                 "SELECT sender_id FROM messages WHERE conversation_id=? ORDER BY seq DESC LIMIT ?",
                 (conv["id"], AGENT_CAP)).fetchall()
@@ -789,13 +842,36 @@ class Handler(BaseHTTPRequestHandler):
             if not pid:
                 raise ApiError(400, "id_required", "participant id required")
             tok = secrets.token_urlsafe(24)
-            c.execute("INSERT INTO participants(id,display_name,kind,token_hash,contact_policy,allowed_peers,created_at)"
-                      " VALUES(?,?,?,?,?,?,?)",
+            c.execute("INSERT INTO participants(id,display_name,kind,token_hash,contact_policy,allowed_peers,may_initiate_to,may_receive_from,created_at)"
+                      " VALUES(?,?,?,?,?,?,?,?,?)",
                       (pid, body.get("display_name") or pid, body.get("kind") or "agent",
                        token_hash(tok), body.get("contact_policy") or "open",
-                       body.get("allowed_peers") or "", now_iso()))
+                       body.get("allowed_peers") or "",
+                       body.get("may_initiate_to") or "",
+                       body.get("may_receive_from") or "", now_iso()))
             audit(c, "admin", "participant_created", pid)
             return self._send(201, {"id": pid, "token": tok})
+        if u.path.startswith("/admin/participants/") and u.path.endswith("/policy"):
+            self._admin()
+            pid = u.path.split("/")[3]
+            if not get_participant(c, pid):
+                raise ApiError(404, "no_such_participant", pid)
+            fields = [f for f in ("contact_policy", "allowed_peers",
+                                  "may_initiate_to", "may_receive_from") if f in body]
+            if not fields:
+                raise ApiError(400, "no_fields", "no policy fields provided")
+            if "contact_policy" in fields and body["contact_policy"] not in ("open", "restricted"):
+                raise ApiError(400, "bad_policy", "contact_policy must be 'open' or 'restricted'")
+            for f in fields:
+                c.execute(f"UPDATE participants SET {f}=? WHERE id=?",
+                          (body[f] if f == "contact_policy" else body[f] or "", pid))
+            audit(c, "admin", "participant_policy_updated", f"{pid}: {','.join(fields)}")
+            row = get_participant(c, pid)
+            return self._send(200, {"id": pid,
+                                    "contact_policy": row["contact_policy"],
+                                    "allowed_peers": row["allowed_peers"],
+                                    "may_initiate_to": row["may_initiate_to"],
+                                    "may_receive_from": row["may_receive_from"]})
         if u.path.startswith("/admin/participants/") and u.path.endswith("/login-link"):
             self._admin()
             pid = u.path.split("/")[3]

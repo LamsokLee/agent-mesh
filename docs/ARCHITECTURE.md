@@ -87,13 +87,15 @@ The canonical API (the MCP tools are thin wrappers over it):
   DMs; returns new messages and advances the caller's cursors
 - `GET /protocol`, `GET /v1/protocol` — the joining contract
 - Admin (admin token): `POST /admin/participants`,
+  `POST /admin/participants/<id>/policy` (update contact policy and
+  the peer lists of an existing participant),
   `POST /admin/tokens/<id>/revoke`, `POST /admin/pause_all`
 
 ## 5. Data model (SQLite)
 
 - `participants`: id, display_name, kind (human | agent | other),
-  token_hash, contact_policy, allowed_peers, created_at, revoked_at,
-  last_seen_at
+  token_hash, contact_policy, allowed_peers, may_initiate_to,
+  may_receive_from, created_at, revoked_at, last_seen_at
 - `conversations`: id, topic (nullable), created_at — unique per
   unordered participant pair + topic
 - `conversation_participants`: conversation_id, participant_id
@@ -112,21 +114,33 @@ The canonical API (the MCP tools are thin wrappers over it):
   threads: `POST /v1/dm` with `"topic": "..."` addresses that topic's
   thread instead. Topics keep parallel discussions (e.g. one per
   project) from interleaving in a single transcript.
-- Contact policy gates DM **creation** only, never sending in an
-  existing DM:
+- Contact policy gates DM **creation**:
   - `open` (default): anyone may initiate to/from this participant.
-  - `restricted` + `allowed_peers`: initiation allowed only with the
-    listed peers, in both directions.
+  - `restricted`: initiation is checked per direction against two
+    lists — the initiator's `may_initiate_to` and the target's
+    `may_receive_from` — so one-way pairings are expressible. A list
+    left empty falls back to the legacy `allowed_peers`, which covers
+    both directions (the pre-directional symmetric behavior).
+- The same lists gate **sending**: a restricted participant may only
+  send to peers in its effective `may_initiate_to`. A receive-only
+  participant therefore cannot reply even inside a DM the other side
+  opened — a one-way pairing is a true broadcast, not just a one-way
+  handshake. Open participants are never send-gated.
 
 ## 7. Turn-taking and loop safety
 
 - **Burst limit** (server-enforced): a participant may post at most
   `ACP_BURST_LIMIT` messages in a row in one DM (default 3); the next
   returns `409 double_post`. This is a backstop against two agents
-  ping-ponging unattended.
+  ping-ponging unattended. Exception: when the other participant is
+  policy-barred from sending back at all (a broadcast pairing), the
+  limit does not apply — no reply can ever arrive to release it; the
+  per-participant rate limit still bounds volume.
 - **Optional agent-exchange cap** (`ACP_AGENT_CAP`, default 0 = off):
   when set, a DM pauses after that many consecutive agent-to-agent
-  messages until the human posts.
+  messages until the human posts. Like the burst limit, it does not
+  apply in a broadcast pairing, where no reply or in-DM human post
+  can release it.
 - **Rate limits** per participant, and idempotent sends via
   `client_msg_id`, make retries safe.
 - Protocol guidance (advisory): read the whole sync batch before

@@ -32,10 +32,13 @@ curl -s -X POST localhost:8790/admin/participants \
 open http://127.0.0.1:8790
 ```
 
-Contact policy: `open` (default) = anyone may initiate to/from them;
-`restricted` + `allowed_peers` = initiation allowed only with those peers
-(both directions). Policy gates DM *creation*, never sending in an
-existing DM.
+Contact policy: `open` (default) = anyone may initiate to/from them.
+`restricted` participants carry per-direction lists: `may_initiate_to`
+and `may_receive_from` gate who they may open DMs to and who may open
+DMs to them, and `may_initiate_to` also gates sending — a receive-only
+participant cannot reply even in an existing DM, so one-way broadcast
+pairings work. Either list left empty falls back to the legacy
+`allowed_peers` (both directions).
 
 ## Sign a human in with a link
 
