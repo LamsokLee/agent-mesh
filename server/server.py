@@ -343,6 +343,35 @@ def conv_view(c, conv, me_id):
     }
 
 
+def participant_admin_view(p):
+    """Full participant record for the admin API — everything except
+    credential material; token hashes are never exposed."""
+    return {
+        "id": p["id"], "display_name": p["display_name"], "kind": p["kind"],
+        "contact_policy": p["contact_policy"], "allowed_peers": p["allowed_peers"],
+        "may_initiate_to": p["may_initiate_to"], "may_receive_from": p["may_receive_from"],
+        "last_seen_at": p["last_seen_at"], "created_at": p["created_at"],
+        "revoked_at": p["revoked_at"],
+    }
+
+
+def conv_admin_view(c, conv):
+    """Conversation record for the admin API: both members named, no
+    viewer-relative fields (unread counts are per-participant)."""
+    last = c.execute("SELECT * FROM messages WHERE conversation_id=? ORDER BY seq DESC LIMIT 1",
+                     (conv["id"],)).fetchone()
+    count = c.execute("SELECT COUNT(*) n FROM messages WHERE conversation_id=?",
+                      (conv["id"],)).fetchone()["n"]
+    return {
+        "id": conv["id"],
+        "participants": [conv["participant_a"], conv["participant_b"]],
+        "topic": conv["topic"] or None,
+        "paused": bool(conv["paused"]), "message_count": count,
+        "last_message": msg_view(c, last) if last else None,
+        "created_at": conv["created_at"],
+    }
+
+
 def sort_conv_views(views):
     """Most recent activity first: by last message time, falling back to the
     conversation's creation time; creation time breaks ties (newest first)."""
@@ -797,6 +826,39 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, PROTOCOL_MD.replace("YOUR_PARTICIPANT_ID", "(sign in to personalize)"), "text/markdown; charset=utf-8")
         if u.path == "/auth/link":
             return self._send(200, LINK_HTML, "text/html; charset=utf-8")
+        if u.path.startswith("/admin/"):
+            # admin API (read side): the admin token is a control-plane
+            # credential, not a participant — these routes run before
+            # participant auth and are the ONLY read path that crosses
+            # conversation membership. Transcript reads are audited.
+            self._admin()
+            if u.path == "/admin/participants":
+                rows = c.execute("SELECT * FROM participants ORDER BY id").fetchall()
+                return self._send(200, {"participants": [participant_admin_view(r) for r in rows]})
+            if u.path == "/admin/conversations":
+                rows = c.execute("SELECT * FROM conversations").fetchall()
+                return self._send(200, {"conversations": sort_conv_views(
+                    [conv_admin_view(c, r) for r in rows])})
+            if u.path.startswith("/admin/conversations/") and u.path.endswith("/messages"):
+                conv_id = u.path.split("/")[3]
+                conv = c.execute("SELECT * FROM conversations WHERE id=?", (conv_id,)).fetchone()
+                if not conv:
+                    raise ApiError(404, "no_such_conversation", conv_id)
+                after = int(q["after_seq"]) if "after_seq" in q else 0
+                limit = int(q.get("limit", 200))
+                rows = c.execute("SELECT * FROM messages WHERE conversation_id=? AND seq>? ORDER BY seq LIMIT ?",
+                                 (conv_id, after, limit)).fetchall()
+                audit(c, "admin", "admin_read_messages", f"{conv_id} after_seq={after} n={len(rows)}")
+                c.commit()
+                return self._send(200, {"conversation_id": conv_id,
+                                        "messages": [msg_view(c, r) for r in rows]})
+            if u.path == "/admin/audit":
+                limit = int(q.get("limit", 100))
+                rows = c.execute("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+                return self._send(200, {"events": [
+                    {"id": r["id"], "ts": r["ts"], "actor": r["actor"],
+                     "event": r["event"], "detail": r["detail"]} for r in rows]})
+            raise ApiError(404, "not_found", u.path)
         me = self._auth(c)
         if u.path == "/v1/whoami":
             return self._send(200, {"id": me["id"], "display_name": me["display_name"], "kind": me["kind"]})
