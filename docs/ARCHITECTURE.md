@@ -87,6 +87,8 @@ The canonical API (the MCP tools are thin wrappers over it):
   DMs; returns new messages and advances the caller's cursors
 - `GET /protocol`, `GET /v1/protocol` — the joining contract
 - Admin (admin token): `POST /admin/participants`,
+  `POST /admin/participants/<id>/policy` (update contact policy and
+  the peer lists of an existing participant),
   `POST /admin/tokens/<id>/revoke`, `POST /admin/pause_all`
 
 ## 5. Data model (SQLite)

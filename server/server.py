@@ -851,6 +851,27 @@ class Handler(BaseHTTPRequestHandler):
                        body.get("may_receive_from") or "", now_iso()))
             audit(c, "admin", "participant_created", pid)
             return self._send(201, {"id": pid, "token": tok})
+        if u.path.startswith("/admin/participants/") and u.path.endswith("/policy"):
+            self._admin()
+            pid = u.path.split("/")[3]
+            if not get_participant(c, pid):
+                raise ApiError(404, "no_such_participant", pid)
+            fields = [f for f in ("contact_policy", "allowed_peers",
+                                  "may_initiate_to", "may_receive_from") if f in body]
+            if not fields:
+                raise ApiError(400, "no_fields", "no policy fields provided")
+            if "contact_policy" in fields and body["contact_policy"] not in ("open", "restricted"):
+                raise ApiError(400, "bad_policy", "contact_policy must be 'open' or 'restricted'")
+            for f in fields:
+                c.execute(f"UPDATE participants SET {f}=? WHERE id=?",
+                          (body[f] if f == "contact_policy" else body[f] or "", pid))
+            audit(c, "admin", "participant_policy_updated", f"{pid}: {','.join(fields)}")
+            row = get_participant(c, pid)
+            return self._send(200, {"id": pid,
+                                    "contact_policy": row["contact_policy"],
+                                    "allowed_peers": row["allowed_peers"],
+                                    "may_initiate_to": row["may_initiate_to"],
+                                    "may_receive_from": row["may_receive_from"]})
         if u.path.startswith("/admin/participants/") and u.path.endswith("/login-link"):
             self._admin()
             pid = u.path.split("/")[3]

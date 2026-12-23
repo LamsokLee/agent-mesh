@@ -234,6 +234,21 @@ def main():
         req("POST", "/admin/participants/ghost/login-link", ADMIN, {}, expect=404)
         req("POST", "/admin/participants/alice/login-link", toks["alice"], {}, expect=401)
 
+        # policy update endpoint: sender1 (initiate-only) gains scribe in
+        # may_receive_from; a NEW topic thread forces a fresh gate
+        # evaluation, so scribe's initiation now succeeds where the
+        # default thread was refused above
+        _, pol = req("POST", "/admin/participants/sender1/policy", ADMIN,
+                     {"may_receive_from": "scribe"}, expect=200)
+        assert pol["may_receive_from"] == "scribe" and pol["may_initiate_to"] == "scribe", pol
+        req("POST", "/v1/dm", toks["scribe"],
+            {"with": "sender1", "topic": "after-policy-update", "body": "now allowed"}, expect=201)
+        req("POST", "/admin/participants/ghost/policy", ADMIN,
+            {"may_receive_from": "scribe"}, expect=404)
+        req("POST", "/admin/participants/sender1/policy", toks["alice"],
+            {"may_receive_from": "scribe"}, expect=401)
+        req("POST", "/admin/participants/sender1/policy", ADMIN, {}, expect=400)
+
         # revoked token stops working
         req("POST", "/admin/tokens/rover/revoke", ADMIN, expect=200)
         req("GET", "/v1/participants", toks["rover"], expect=401)
