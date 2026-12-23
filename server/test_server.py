@@ -277,6 +277,32 @@ def main():
         assert any(e == "admin_read_messages" and conv in d for e, d in ev), ev
         assert any(e == "participant_policy_updated" for e, _ in ev), ev
 
+        # pair-policy endpoint (the admin matrix writes through it):
+        # modes move both directions atomically, open participants
+        # materialize instead of losing their other permissions
+        for pid in ("mx1", "mx2"):
+            _, out = req("POST", "/admin/participants", ADMIN,
+                         {"id": pid, "display_name": pid.upper()}, expect=201)
+            toks[pid] = out["token"]
+        req("POST", "/admin/pair-policy", ADMIN, {"a": "mx1", "b": "mx2", "mode": "sideways"}, expect=400)
+        req("POST", "/admin/pair-policy", ADMIN, {"a": "mx1", "b": "mx1", "mode": "both"}, expect=400)
+        req("POST", "/admin/pair-policy", ADMIN, {"a": "mx1", "b": "ghost", "mode": "both"}, expect=404)
+        req("POST", "/admin/pair-policy", toks["alice"], {"a": "mx1", "b": "mx2", "mode": "both"}, expect=401)
+        _, pp = req("POST", "/admin/pair-policy", ADMIN, {"a": "mx1", "b": "mx2", "mode": "blocked"}, expect=200)
+        assert pp["a_to_b"] is False and pp["b_to_a"] is False, pp
+        _, ap2 = req("GET", "/admin/participants", ADMIN, expect=200)
+        mx1_rec = [p for p in ap2["participants"] if p["id"] == "mx1"][0]
+        assert mx1_rec["contact_policy"] == "restricted", mx1_rec
+        assert "scribe" in mx1_rec["may_initiate_to"] and "mx2" not in mx1_rec["may_initiate_to"], mx1_rec
+        req("POST", "/v1/dm", toks["mx2"], {"with": "mx1", "topic": "mx-a"}, expect=403)
+        _, pp = req("POST", "/admin/pair-policy", ADMIN, {"a": "mx1", "b": "mx2", "mode": "a_to_b"}, expect=200)
+        assert pp["a_to_b"] is True and pp["b_to_a"] is False, pp
+        req("POST", "/v1/dm", toks["mx1"], {"with": "mx2", "topic": "mx-b"}, expect=201)
+        req("POST", "/v1/dm", toks["mx2"], {"with": "mx1", "topic": "mx-c"}, expect=403)
+        _, pp = req("POST", "/admin/pair-policy", ADMIN, {"a": "mx1", "b": "mx2", "mode": "both"}, expect=200)
+        assert pp["a_to_b"] is True and pp["b_to_a"] is True, pp
+        req("POST", "/v1/dm", toks["mx2"], {"with": "mx1", "topic": "mx-d"}, expect=201)
+
         # revoked token stops working
         req("POST", "/admin/tokens/rover/revoke", ADMIN, expect=200)
         req("GET", "/v1/participants", toks["rover"], expect=401)

@@ -187,6 +187,63 @@ def check_initiate(c, initiator, target):
                            f"{target['id']} is restricted and does not allow contact from {initiator['id']}")
 
 
+def _apply_direction_side(c, p, other_id, col, want, all_ids):
+    """Write one side of a directional permission for participant p
+    (col is p's list governing the direction, other_id the peer) so the
+    direction becomes allowed (want) or blocked, preserving every other
+    effective permission p has:
+
+    - an open participant who must lose one direction flips to
+      restricted, with both lists materialized to everyone else;
+    - a restricted participant's other list is materialized from its
+      effective value at the same time, and allowed_peers is cleared —
+      its content now lives in the two directional lists, and leaving
+      it would let the empty-list fallback resurrect permissions that
+      were just removed.
+    Returns True if a row was written."""
+    if p["contact_policy"] == "open" and want:
+        return False  # already allowed toward everyone on this side
+    everyone = all_ids - {p["id"]}
+    other_col = "may_receive_from" if col == "may_initiate_to" else "may_initiate_to"
+
+    def cur(colname):
+        if p["contact_policy"] == "open":
+            return set(everyone)
+        return set(_directional_list(p, colname))
+
+    new, new_other = cur(col), cur(other_col)
+    if want:
+        new.add(other_id)
+    else:
+        new.discard(other_id)
+    vals = {col: ",".join(sorted(new)), other_col: ",".join(sorted(new_other))}
+    c.execute("UPDATE participants SET contact_policy='restricted', may_initiate_to=?, "
+              "may_receive_from=?, allowed_peers='' WHERE id=?",
+              (vals["may_initiate_to"], vals["may_receive_from"], p["id"]))
+    return True
+
+
+def set_pair_mode(c, a_id, b_id, mode):
+    """Set both initiation directions between a and b from one mode:
+    both | a_to_b | b_to_a | blocked (the admin policy matrix writes
+    through here). Returns (a_to_b, b_to_a) as check_initiate sees
+    them after the write."""
+    all_ids = {r["id"] for r in c.execute("SELECT id FROM participants").fetchall()}
+    for src, dst, want in ((a_id, b_id, mode in ("both", "a_to_b")),
+                           (b_id, a_id, mode in ("both", "b_to_a"))):
+        _apply_direction_side(c, get_participant(c, src), dst, "may_initiate_to", want, all_ids)
+        _apply_direction_side(c, get_participant(c, dst), src, "may_receive_from", want, all_ids)
+
+    def allowed(x, y):
+        try:
+            check_initiate(c, get_participant(c, x), get_participant(c, y))
+            return True
+        except ApiError:
+            return False
+
+    return allowed(a_id, b_id), allowed(b_id, a_id)
+
+
 def normalize_topic(topic):
     topic = (topic or "").strip()
     if len(topic) > 200:
@@ -1085,6 +1142,20 @@ class Handler(BaseHTTPRequestHandler):
                                     "allowed_peers": row["allowed_peers"],
                                     "may_initiate_to": row["may_initiate_to"],
                                     "may_receive_from": row["may_receive_from"]})
+        if u.path == "/admin/pair-policy":
+            self._admin()
+            a_id, b_id, mode = body.get("a"), body.get("b"), body.get("mode")
+            if mode not in ("both", "a_to_b", "b_to_a", "blocked"):
+                raise ApiError(400, "bad_mode", "mode must be both|a_to_b|b_to_a|blocked")
+            if not a_id or not b_id or a_id == b_id:
+                raise ApiError(400, "bad_pair", "a and b must be two different participants")
+            for pid in (a_id, b_id):
+                if not get_participant(c, pid):
+                    raise ApiError(404, "no_such_participant", pid)
+            ab, ba = set_pair_mode(c, a_id, b_id, mode)
+            audit(c, "admin", "pair_policy_updated", f"{a_id}<->{b_id} mode={mode}")
+            return self._send(200, {"a": a_id, "b": b_id, "mode": mode,
+                                    "a_to_b": ab, "b_to_a": ba})
         if u.path.startswith("/admin/participants/") and u.path.endswith("/login-link"):
             self._admin()
             pid = u.path.split("/")[3]
