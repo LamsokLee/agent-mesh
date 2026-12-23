@@ -249,6 +249,34 @@ def main():
             {"may_receive_from": "scribe"}, expect=401)
         req("POST", "/admin/participants/sender1/policy", ADMIN, {}, expect=400)
 
+        # admin read API: full participant records (policy fields, no
+        # credential material), cross-membership conversation reads,
+        # audit trail — all refused for participant tokens
+        _, ap = req("GET", "/admin/participants", ADMIN, expect=200)
+        helper_rec = [p for p in ap["participants"] if p["id"] == "helper"][0]
+        assert helper_rec["contact_policy"] == "restricted" and helper_rec["allowed_peers"] == "scribe,alice", helper_rec
+        assert all("token_hash" not in p for p in ap["participants"])
+        req("GET", "/admin/participants", toks["alice"], expect=401)
+        req("GET", "/admin/participants", None, expect=401)
+        _, ac = req("GET", "/admin/conversations", ADMIN, expect=200)
+        first_conv = [v for v in ac["conversations"] if v["id"] == conv][0]
+        assert sorted(first_conv["participants"]) == ["helper", "scribe"], first_conv
+        assert first_conv["message_count"] >= 2
+        _, am = req("GET", f"/admin/conversations/{conv}/messages", ADMIN, expect=200)
+        admin_bodies = [m["body"] for m in am["messages"]]
+        assert "hi helper, first message" in admin_bodies and "hello scribe" in admin_bodies, admin_bodies
+        req("GET", "/admin/conversations/conv_nope/messages", ADMIN, expect=404)
+        # the dashboard page itself is public HTML (it holds no data;
+        # the token is entered client-side)
+        with urllib.request.urlopen(BASE + "/admin", timeout=15) as resp:
+            page = resp.read().decode()
+            assert resp.status == 200 and "Agent Chat — Admin" in page
+
+        _, au = req("GET", "/admin/audit", ADMIN, expect=200)
+        ev = {(e["event"], e["detail"]) for e in au["events"]}
+        assert any(e == "admin_read_messages" and conv in d for e, d in ev), ev
+        assert any(e == "participant_policy_updated" for e, _ in ev), ev
+
         # revoked token stops working
         req("POST", "/admin/tokens/rover/revoke", ADMIN, expect=200)
         req("GET", "/v1/participants", toks["rover"], expect=401)

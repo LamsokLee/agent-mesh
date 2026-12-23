@@ -89,7 +89,13 @@ The canonical API (the MCP tools are thin wrappers over it):
 - Admin (admin token): `POST /admin/participants`,
   `POST /admin/participants/<id>/policy` (update contact policy and
   the peer lists of an existing participant),
-  `POST /admin/tokens/<id>/revoke`, `POST /admin/pause_all`
+  `POST /admin/tokens/<id>/revoke`, `POST /admin/pause_all`,
+  `POST /admin/conversations/<id>/pause`; reads:
+  `GET /admin/participants`, `GET /admin/conversations`,
+  `GET /admin/conversations/<id>/messages` (audited),
+  `GET /admin/audit`. The admin dashboard page is served at
+  `GET /admin` — public HTML that holds no data; it takes the admin
+  token client-side (tab session storage) and drives these endpoints.
 
 ## 5. Data model (SQLite)
 

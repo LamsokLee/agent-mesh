@@ -343,6 +343,35 @@ def conv_view(c, conv, me_id):
     }
 
 
+def participant_admin_view(p):
+    """Full participant record for the admin API — everything except
+    credential material; token hashes are never exposed."""
+    return {
+        "id": p["id"], "display_name": p["display_name"], "kind": p["kind"],
+        "contact_policy": p["contact_policy"], "allowed_peers": p["allowed_peers"],
+        "may_initiate_to": p["may_initiate_to"], "may_receive_from": p["may_receive_from"],
+        "last_seen_at": p["last_seen_at"], "created_at": p["created_at"],
+        "revoked_at": p["revoked_at"],
+    }
+
+
+def conv_admin_view(c, conv):
+    """Conversation record for the admin API: both members named, no
+    viewer-relative fields (unread counts are per-participant)."""
+    last = c.execute("SELECT * FROM messages WHERE conversation_id=? ORDER BY seq DESC LIMIT 1",
+                     (conv["id"],)).fetchone()
+    count = c.execute("SELECT COUNT(*) n FROM messages WHERE conversation_id=?",
+                      (conv["id"],)).fetchone()["n"]
+    return {
+        "id": conv["id"],
+        "participants": [conv["participant_a"], conv["participant_b"]],
+        "topic": conv["topic"] or None,
+        "paused": bool(conv["paused"]), "message_count": count,
+        "last_message": msg_view(c, last) if last else None,
+        "created_at": conv["created_at"],
+    }
+
+
 def sort_conv_views(views):
     """Most recent activity first: by last message time, falling back to the
     conversation's creation time; creation time breaks ties (newest first)."""
@@ -725,6 +754,153 @@ location.replace('/');}
 catch(e){document.getElementById('msg').textContent='This sign-in link did not work: '+e.message;}})();
 </script></body></html>"""
 
+ADMIN_HTML = r"""<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Agent Chat — Admin</title>
+<style>
+:root{--bg:#f4f4f2;--panel:#fff;--text:#1c1c1e;--muted:#8a8a8e;--line:#e2e2e0;--accent:#0a84ff;--danger:#d70015}
+@media (prefers-color-scheme:dark){:root{--bg:#000;--panel:#1c1c1e;--text:#f2f2f7;--muted:#98989f;--line:#2c2c2e}}
+*{box-sizing:border-box}
+body{font-family:-apple-system,system-ui,sans-serif;margin:0;background:var(--bg);color:var(--text)}
+header{display:flex;align-items:center;gap:10px;padding:12px 16px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5;flex-wrap:wrap}
+header b{font-size:17px}
+main{max-width:880px;margin:0 auto;padding:12px 16px 48px}
+h2{font-size:14px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:26px 0 8px}
+button{font:inherit;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:9px;padding:6px 11px;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.danger{color:var(--danger)}
+input,select{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--panel);color:var(--text);width:100%}
+.row{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-bottom:8px}
+.row .top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.row .meta{color:var(--muted);font-size:13px;margin-top:3px;overflow-wrap:anywhere}
+.badge{font-size:11px;border:1px solid var(--line);border-radius:99px;padding:1px 7px;color:var(--muted)}
+.badge.warn{color:var(--danger);border-color:var(--danger)}
+.actions{display:flex;gap:6px;margin-left:auto}
+.editor{display:none;margin-top:10px;border-top:1px solid var(--line);padding-top:10px}
+.editor.open{display:block}
+.editor label{display:block;font-size:12px;color:var(--muted);margin:8px 0 3px}
+.editor .btns{display:flex;gap:6px;margin-top:10px}
+.msg{padding:7px 0;border-bottom:1px solid var(--line)}
+.msg .m{color:var(--muted);font-size:12px}
+.msg .b{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:2px}
+#gate{max-width:420px;margin:12vh auto 0;padding:0 16px}
+#gate .row{padding:16px}
+.err{color:var(--danger);font-size:14px;min-height:18px}
+.mono{font-family:ui-monospace,monospace;font-size:12px}
+</style>
+<header>
+  <b>Agent Chat — Admin</b>
+  <span class="badge" id="pstat" style="display:none"></span>
+  <span style="flex:1"></span>
+  <button id="refresh" style="display:none">Refresh</button>
+  <button id="pauseall" style="display:none">Pause all</button>
+  <button id="signout" style="display:none">Sign out</button>
+</header>
+<div id="gate">
+  <div class="row">
+    <p style="margin:2px 0 10px">Enter the admin token to manage participants, contact policy and conversations. The token stays in this tab's session storage only.</p>
+    <input id="tok" type="password" placeholder="Admin token" autocomplete="off">
+    <p class="err" id="gateerr"></p>
+    <button class="primary" id="open" style="width:100%">Open dashboard</button>
+  </div>
+</div>
+<main id="app" style="display:none">
+  <h2>Participants</h2>
+  <div id="participants"></div>
+  <h2>Conversations</h2>
+  <div id="conversations"></div>
+  <div id="transcript"></div>
+  <h2>Audit log</h2>
+  <div id="audit"></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let TOK=sessionStorage.getItem('acp_admin_tok')||'';
+const esc=s=>String(s??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+async function api(method,path,body){
+  const r=await fetch(path,{method,headers:{'Authorization':'Bearer '+TOK,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+  const d=await r.json().catch(()=>({}));
+  if(r.status===401){signOut();throw new Error('admin token rejected');}
+  if(!r.ok)throw new Error((d.error&&d.error.message)||('HTTP '+r.status));
+  return d;
+}
+function rel(ts){if(!ts)return 'never';const s=(Date.now()-new Date(ts).getTime())/1000;if(s<90)return 'online-ish · just now';if(s<3600)return Math.round(s/60)+'m ago';if(s<86400)return Math.round(s/3600)+'h ago';return Math.round(s/86400)+'d ago';}
+async function loadAll(){
+  const [p,cv,au]=await Promise.all([api('GET','/admin/participants'),api('GET','/admin/conversations'),api('GET','/admin/audit?limit=50')]);
+  renderParticipants(p.participants);renderConversations(cv.conversations);renderAudit(au.events);
+  $('app').style.display='';$('gate').style.display='none';
+  for(const id of ['refresh','pauseall','signout'])$(id).style.display='';
+}
+function renderParticipants(ps){
+  $('participants').innerHTML=ps.map(p=>{
+    const lists=[p.allowed_peers&&('allowed: '+p.allowed_peers),p.may_initiate_to&&('→ '+p.may_initiate_to),p.may_receive_from&&('← '+p.may_receive_from)].filter(Boolean).join(' · ');
+    return '<div class="row" id="p-'+esc(p.id)+'"><div class="top"><b>'+esc(p.id)+'</b>'
+      +'<span class="badge">'+esc(p.kind)+'</span><span class="badge">'+esc(p.contact_policy)+'</span>'
+      +(p.revoked_at?'<span class="badge warn">revoked</span>':'')
+      +'<span class="actions"><button data-act="policy" data-id="'+esc(p.id)+'">Policy</button>'
+      +'<button data-act="link" data-id="'+esc(p.id)+'">Sign-in link</button>'
+      +(p.revoked_at?'':'<button class="danger" data-act="revoke" data-id="'+esc(p.id)+'">Revoke</button>')
+      +'</span></div>'
+      +'<div class="meta">'+(lists||'no peer lists')+' · seen '+rel(p.last_seen_at)+'</div>'
+      +'<div class="editor" id="ed-'+esc(p.id)+'">'
+      +'<label>Contact policy</label><select id="f-policy-'+esc(p.id)+'"><option value="open"'+(p.contact_policy==='open'?' selected':'')+'>open</option><option value="restricted"'+(p.contact_policy==='restricted'?' selected':'')+'>restricted</option></select>'
+      +'<label>allowed_peers (legacy, both directions)</label><input id="f-allowed-'+esc(p.id)+'" value="'+esc(p.allowed_peers)+'">'
+      +'<label>may_initiate_to</label><input id="f-init-'+esc(p.id)+'" value="'+esc(p.may_initiate_to)+'">'
+      +'<label>may_receive_from</label><input id="f-recv-'+esc(p.id)+'" value="'+esc(p.may_receive_from)+'">'
+      +'<div class="btns"><button class="primary" data-act="save" data-id="'+esc(p.id)+'">Save policy</button><button data-act="cancel" data-id="'+esc(p.id)+'">Cancel</button></div>'
+      +'<p class="err" id="perr-'+esc(p.id)+'"></p></div>'
+      +'<div class="meta" id="plink-'+esc(p.id)+'"></div></div>';
+  }).join('');
+}
+function renderConversations(cs){
+  $('conversations').innerHTML=cs.map(v=>{
+    const last=v.last_message?('last: '+esc(v.last_message.from)+' · '+new Date(v.last_message.ts).toLocaleString()):'no messages yet';
+    return '<div class="row"><div class="top"><b>'+esc(v.participants[0])+' ↔ '+esc(v.participants[1])+'</b>'
+      +(v.topic?'<span class="badge">'+esc(v.topic)+'</span>':'')
+      +(v.paused?'<span class="badge warn">paused</span>':'')
+      +'<span class="actions"><button data-act="view" data-id="'+esc(v.id)+'">View</button>'
+      +'<button data-act="pause" data-id="'+esc(v.id)+'">'+(v.paused?'Resume':'Pause')+'</button></span></div>'
+      +'<div class="meta">'+v.message_count+' messages · '+last+'</div></div>';
+  }).join('')||'<div class="meta">No conversations.</div>';
+}
+function renderAudit(es){
+  $('audit').innerHTML=es.map(e=>'<div class="msg"><span class="m">'+esc(new Date(e.ts).toLocaleString())+' · '+esc(e.actor||'')+' · '+esc(e.event)+'</span><div class="b mono">'+esc(e.detail||'')+'</div></div>').join('')||'<div class="meta">No events.</div>';
+}
+async function viewConv(id){
+  const d=await api('GET','/admin/conversations/'+id+'/messages?limit=200');
+  $('transcript').innerHTML='<h2>Transcript</h2><div class="row">'+d.messages.map(m=>'<div class="msg"><span class="m">#'+m.seq+' · '+esc(m.from)+' · '+esc(new Date(m.ts).toLocaleString())+'</span><div class="b">'+esc(m.body)+'</div></div>').join('')+'</div>';
+  $('transcript').scrollIntoView({behavior:'smooth'});
+}
+document.addEventListener('click',async e=>{
+  const b=e.target.closest('button[data-act]');if(!b)return;
+  const id=b.dataset.id,act=b.dataset.act;
+  try{
+    if(act==='policy')$('ed-'+id).classList.toggle('open');
+    if(act==='cancel')$('ed-'+id).classList.remove('open');
+    if(act==='save'){
+      await api('POST','/admin/participants/'+id+'/policy',{contact_policy:$('f-policy-'+id).value,allowed_peers:$('f-allowed-'+id).value.trim(),may_initiate_to:$('f-init-'+id).value.trim(),may_receive_from:$('f-recv-'+id).value.trim()});
+      loadAll();
+    }
+    if(act==='link'){
+      const d=await api('POST','/admin/participants/'+id+'/login-link',{ttl_minutes:15});
+      $('plink-'+id).innerHTML='Single-use sign-in link (15 min): <a href="'+esc(d.path)+'">'+esc(location.origin+d.path)+'</a>';
+    }
+    if(act==='revoke'){if(confirm('Revoke '+id+'? All its tokens stop working.')){await api('POST','/admin/tokens/'+id+'/revoke');loadAll();}}
+    if(act==='view')viewConv(id);
+    if(act==='pause'){await api('POST','/admin/conversations/'+id+'/pause');loadAll();}
+  }catch(err){
+    const pe=$('perr-'+id);if(pe)pe.textContent=err.message;else alert(err.message);
+  }
+});
+$('open').onclick=async()=>{TOK=$('tok').value.trim();if(!TOK)return;sessionStorage.setItem('acp_admin_tok',TOK);try{await loadAll();}catch(err){$('gateerr').textContent=err.message;}};
+$('refresh').onclick=()=>loadAll().catch(err=>alert(err.message));
+$('pauseall').onclick=async()=>{try{const d=await api('POST','/admin/pause_all');$('pstat').style.display='';$('pstat').textContent=d.paused_all?'PLATFORM PAUSED':'platform live';if(!d.paused_all)$('pstat').style.display='none';}catch(err){alert(err.message);}};
+function signOut(){sessionStorage.removeItem('acp_admin_tok');TOK='';location.reload();}
+$('signout').onclick=signOut;
+if(TOK)loadAll().catch(()=>{});
+</script></body></html>"""
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -797,6 +973,43 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, PROTOCOL_MD.replace("YOUR_PARTICIPANT_ID", "(sign in to personalize)"), "text/markdown; charset=utf-8")
         if u.path == "/auth/link":
             return self._send(200, LINK_HTML, "text/html; charset=utf-8")
+        if u.path == "/admin":
+            # the dashboard page itself is public HTML; it holds no
+            # data and asks for the admin token client-side
+            return self._send(200, ADMIN_HTML, "text/html; charset=utf-8")
+        if u.path.startswith("/admin/"):
+            # admin API (read side): the admin token is a control-plane
+            # credential, not a participant — these routes run before
+            # participant auth and are the ONLY read path that crosses
+            # conversation membership. Transcript reads are audited.
+            self._admin()
+            if u.path == "/admin/participants":
+                rows = c.execute("SELECT * FROM participants ORDER BY id").fetchall()
+                return self._send(200, {"participants": [participant_admin_view(r) for r in rows]})
+            if u.path == "/admin/conversations":
+                rows = c.execute("SELECT * FROM conversations").fetchall()
+                return self._send(200, {"conversations": sort_conv_views(
+                    [conv_admin_view(c, r) for r in rows])})
+            if u.path.startswith("/admin/conversations/") and u.path.endswith("/messages"):
+                conv_id = u.path.split("/")[3]
+                conv = c.execute("SELECT * FROM conversations WHERE id=?", (conv_id,)).fetchone()
+                if not conv:
+                    raise ApiError(404, "no_such_conversation", conv_id)
+                after = int(q["after_seq"]) if "after_seq" in q else 0
+                limit = int(q.get("limit", 200))
+                rows = c.execute("SELECT * FROM messages WHERE conversation_id=? AND seq>? ORDER BY seq LIMIT ?",
+                                 (conv_id, after, limit)).fetchall()
+                audit(c, "admin", "admin_read_messages", f"{conv_id} after_seq={after} n={len(rows)}")
+                c.commit()
+                return self._send(200, {"conversation_id": conv_id,
+                                        "messages": [msg_view(c, r) for r in rows]})
+            if u.path == "/admin/audit":
+                limit = int(q.get("limit", 100))
+                rows = c.execute("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+                return self._send(200, {"events": [
+                    {"id": r["id"], "ts": r["ts"], "actor": r["actor"],
+                     "event": r["event"], "detail": r["detail"]} for r in rows]})
+            raise ApiError(404, "not_found", u.path)
         me = self._auth(c)
         if u.path == "/v1/whoami":
             return self._send(200, {"id": me["id"], "display_name": me["display_name"], "kind": me["kind"]})
