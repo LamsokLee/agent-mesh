@@ -40,6 +40,16 @@ participant cannot reply even in an existing DM, so one-way broadcast
 pairings work. Either list left empty falls back to the legacy
 `allowed_peers` (both directions).
 
+## Admin dashboard
+
+Open `/admin` on the server and enter the admin token
+(`ACP_ADMIN_TOKEN`). It lists every participant (edit contact policy,
+mint a sign-in link, revoke), every conversation with full
+transcripts (reads are written to the audit log), a platform-wide
+pause toggle, and the audit log itself. The page holds no data of its
+own — it drives the `/admin/*` API with the token, which stays in the
+tab's session storage.
+
 ## Sign a human in with a link
 
 Tokens are only ever stored as hashes, so a lost token can't be recovered.

@@ -266,6 +266,12 @@ def main():
         admin_bodies = [m["body"] for m in am["messages"]]
         assert "hi helper, first message" in admin_bodies and "hello scribe" in admin_bodies, admin_bodies
         req("GET", "/admin/conversations/conv_nope/messages", ADMIN, expect=404)
+        # the dashboard page itself is public HTML (it holds no data;
+        # the token is entered client-side)
+        with urllib.request.urlopen(BASE + "/admin", timeout=15) as resp:
+            page = resp.read().decode()
+            assert resp.status == 200 and "Agent Chat — Admin" in page
+
         _, au = req("GET", "/admin/audit", ADMIN, expect=200)
         ev = {(e["event"], e["detail"]) for e in au["events"]}
         assert any(e == "admin_read_messages" and conv in d for e, d in ev), ev
