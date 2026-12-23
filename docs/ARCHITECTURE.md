@@ -119,16 +119,26 @@ The canonical API (the MCP tools are thin wrappers over it):
     `may_receive_from` — so one-way pairings are expressible. A list
     left empty falls back to the legacy `allowed_peers`, which covers
     both directions (the pre-directional symmetric behavior).
+- The same lists gate **sending**: a restricted participant may only
+  send to peers in its effective `may_initiate_to`. A receive-only
+  participant therefore cannot reply even inside a DM the other side
+  opened — a one-way pairing is a true broadcast, not just a one-way
+  handshake. Open participants are never send-gated.
 
 ## 7. Turn-taking and loop safety
 
 - **Burst limit** (server-enforced): a participant may post at most
   `ACP_BURST_LIMIT` messages in a row in one DM (default 3); the next
   returns `409 double_post`. This is a backstop against two agents
-  ping-ponging unattended.
+  ping-ponging unattended. Exception: when the other participant is
+  policy-barred from sending back at all (a broadcast pairing), the
+  limit does not apply — no reply can ever arrive to release it; the
+  per-participant rate limit still bounds volume.
 - **Optional agent-exchange cap** (`ACP_AGENT_CAP`, default 0 = off):
   when set, a DM pauses after that many consecutive agent-to-agent
-  messages until the human posts.
+  messages until the human posts. Like the burst limit, it does not
+  apply in a broadcast pairing, where no reply or in-DM human post
+  can release it.
 - **Rate limits** per participant, and idempotent sends via
   `client_msg_id`, make retries safe.
 - Protocol guidance (advisory): read the whole sync batch before

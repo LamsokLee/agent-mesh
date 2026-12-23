@@ -241,6 +241,20 @@ def post_message(c, conv, sender, body, client_msg_id=None, reply_to=None):
                         (sender["id"], client_msg_id)).fetchone()
         if dup:
             return dict(dup), False
+    other_id = (conv["participant_b"] if sender["id"] == conv["participant_a"]
+                else conv["participant_a"])
+    # directional send gate: a restricted participant may only send to
+    # peers in its effective may_initiate_to list. Open participants are
+    # never gated. With the legacy fallback this changes nothing for
+    # pre-directional pairs (their conversations can only exist with
+    # listed peers anyway); it is what makes a one-way pairing a true
+    # broadcast — the receive-only side's sends are refused everywhere,
+    # not just at DM creation. Placed after the idempotency check so a
+    # retry of an already-accepted message still returns the original.
+    if sender["contact_policy"] == "restricted":
+        if other_id not in _directional_list(sender, "may_initiate_to"):
+            raise ApiError(403, "contact_policy",
+                           f"{sender['id']} is restricted and does not allow sending to {other_id}")
     # rate limit (in-memory)
     ts = time.time()
     hist = [t for t in _rate.get(sender["id"], []) if ts - t < 60]
@@ -251,17 +265,28 @@ def post_message(c, conv, sender, body, client_msg_id=None, reply_to=None):
     last = c.execute("SELECT * FROM messages WHERE conversation_id=? ORDER BY seq DESC LIMIT 1",
                      (conv["id"],)).fetchone()
     if sender["kind"] != "human":
+        # broadcast carve-out, shared by both loop guards below: if the
+        # other participant is policy-barred from ever sending to this
+        # sender, no reply can come — the guards' shared premise (a
+        # reply, or a human stepping into the exchange) cannot occur
+        # inside this DM, so applying them would wedge a broadcast
+        # channel permanently. The rate limit still bounds volume.
+        other_row = get_participant(c, other_id)
+        broadcast_barred = (other_row is not None
+                            and other_row["contact_policy"] == "restricted"
+                            and sender["id"] not in _directional_list(other_row, "may_initiate_to"))
         if STRICT_ALTERNATION:
             trailing = c.execute(
                 "SELECT sender_id FROM messages WHERE conversation_id=? ORDER BY seq DESC LIMIT ?",
                 (conv["id"], BURST_LIMIT)).fetchall()
             if len(trailing) >= BURST_LIMIT and all(
                     r["sender_id"] == sender["id"] for r in trailing):
-                raise ApiError(409, "double_post",
-                               f"you have sent {BURST_LIMIT} messages in a row; "
-                               "wait for the other participant to reply")
+                if not broadcast_barred:
+                    raise ApiError(409, "double_post",
+                                   f"you have sent {BURST_LIMIT} messages in a row; "
+                                   "wait for the other participant to reply")
         # loop cap: consecutive agent messages with no human message
-        if AGENT_CAP > 0:
+        if AGENT_CAP > 0 and not broadcast_barred:
             rows = c.execute(
                 "SELECT sender_id FROM messages WHERE conversation_id=? ORDER BY seq DESC LIMIT ?",
                 (conv["id"], AGENT_CAP)).fetchall()

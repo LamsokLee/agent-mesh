@@ -109,8 +109,38 @@ def main():
             toks[pid] = out["token"]
         req("POST", "/v1/dm", toks["scribe"], {"with": "sender1", "body": "hi"}, expect=403)
         req("POST", "/v1/dm", toks["inbox1"], {"with": "scribe", "body": "hi"}, expect=403)
-        req("POST", "/v1/dm", toks["sender1"], {"with": "scribe", "body": "one-way out"}, expect=201)
-        req("POST", "/v1/dm", toks["scribe"], {"with": "inbox1", "body": "one-way in"}, expect=201)
+        _, s_out = req("POST", "/v1/dm", toks["sender1"], {"with": "scribe", "body": "one-way out"}, expect=201)
+        _, i_out = req("POST", "/v1/dm", toks["scribe"], {"with": "inbox1", "body": "one-way in"}, expect=201)
+
+        # send gate: inside the existing threads, sender1 (initiate-only)
+        # may keep sending to scribe, but inbox1 (receive-only) may not
+        # send back to scribe at all
+        req("POST", f"/v1/conversations/{s_out['conversation']['id']}/messages",
+            toks["sender1"], {"body": "still allowed"}, expect=201)
+        req("POST", f"/v1/conversations/{i_out['conversation']['id']}/messages",
+            toks["inbox1"], {"body": "must be refused"}, expect=403)
+
+        # broadcast: bcast (open) feeds sink1 (receive-only from bcast).
+        # Five messages in a row from bcast must ALL pass — the burst
+        # rule's "wait for a reply" premise can never be satisfied by a
+        # policy-barred peer — while sink1's own send is refused.
+        for pid, kind, policy, allowed, init_to, recv_from in [
+            ("bcast", "agent", "open", "", "", ""),
+            ("sink1", "agent", "restricted", "", "", "bcast"),
+        ]:
+            _, out = req("POST", "/admin/participants", ADMIN,
+                         {"id": pid, "kind": kind, "contact_policy": policy,
+                          "allowed_peers": allowed, "may_initiate_to": init_to,
+                          "may_receive_from": recv_from}, expect=201)
+            toks[pid] = out["token"]
+        _, b_out = req("POST", "/v1/dm", toks["bcast"],
+                       {"with": "sink1", "body": "bulletin 1"}, expect=201)
+        bconv = b_out["conversation"]["id"]
+        for i in (2, 3, 4, 5):
+            req("POST", f"/v1/conversations/{bconv}/messages", toks["bcast"],
+                {"body": f"bulletin {i}"}, expect=201)
+        req("POST", f"/v1/conversations/{bconv}/messages", toks["sink1"],
+            {"body": "sink cannot talk back"}, expect=403)
 
         # any-pair: rover initiates a brand-new DM to scribe, scribe discovers it via sync
         code, out3 = req("POST", "/v1/dm", toks["rover"],
