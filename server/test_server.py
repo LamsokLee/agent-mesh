@@ -303,6 +303,16 @@ def main():
         assert pp["a_to_b"] is True and pp["b_to_a"] is True, pp
         req("POST", "/v1/dm", toks["mx2"], {"with": "mx1", "topic": "mx-d"}, expect=201)
 
+        # history windows: before_seq pages backwards from any point;
+        # a large before_seq returns the most recent window
+        _, allm = req("GET", f"/v1/conversations/{conv}/messages?after_seq=0&limit=200", toks["scribe"], expect=200)
+        seqs = [m["seq"] for m in allm["messages"]]
+        assert len(seqs) >= 2
+        _, tail = req("GET", f"/v1/conversations/{conv}/messages?before_seq=999999999&limit=1", toks["scribe"], expect=200)
+        assert [m["seq"] for m in tail["messages"]] == seqs[-1:] and tail["has_earlier"] is True, tail
+        _, earlier = req("GET", f"/v1/conversations/{conv}/messages?before_seq={seqs[-1]}&limit=1", toks["scribe"], expect=200)
+        assert [m["seq"] for m in earlier["messages"]] == seqs[-2:-1], earlier
+
         # revoked token stops working
         req("POST", "/admin/tokens/rover/revoke", ADMIN, expect=200)
         req("GET", "/v1/participants", toks["rover"], expect=401)

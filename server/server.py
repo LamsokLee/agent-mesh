@@ -464,6 +464,7 @@ MCP_TOOLS = [
     {"name": "dm_read", "description": "Read messages in a conversation after a seq (default: my cursor). Long-poll with wait seconds.",
      "inputSchema": {"type": "object", "properties": {
          "conversation_id": {"type": "string"}, "after_seq": {"type": "integer"},
+         "before_seq": {"type": "integer"},
          "wait": {"type": "integer"}, "limit": {"type": "integer"}},
          "required": ["conversation_id"]}},
     {"name": "my_conversations", "description": "List my conversations with unread counts and last message.",
@@ -500,27 +501,41 @@ def mcp_call(c, me, name, args):
         return {"message": msg_view(c, m)}
     if name == "dm_read":
         return read_conversation(c, me, args.get("conversation_id", ""),
-                                 args.get("after_seq"), int(args.get("limit", 100)))
+                                 args.get("after_seq"), int(args.get("limit", 100)),
+                                 args.get("before_seq"))
     if name == "sync":
         return sync_read(c, me, args.get("after_global_seq"), int(args.get("limit", 100)))
     raise ApiError(400, "unknown_tool", f"unknown tool {name}")
 
 
-def read_conversation(c, me, conv_id, after_seq, limit):
+def read_conversation(c, me, conv_id, after_seq, limit, before_seq=None):
     conv = c.execute("SELECT * FROM conversations WHERE id=?", (conv_id,)).fetchone()
     if not conv:
         raise ApiError(404, "no_such_conversation", "unknown conversation_id")
     if me["id"] not in (conv["participant_a"], conv["participant_b"]):
         raise ApiError(403, "not_a_member", "you are not a participant in this conversation")
-    if after_seq is None:
-        cur = c.execute("SELECT last_read_seq FROM cursors WHERE participant_id=? AND conversation_id=?",
-                        (me["id"], conv_id)).fetchone()
-        after_seq = cur["last_read_seq"] if cur else 0
-    rows = c.execute("SELECT * FROM messages WHERE conversation_id=? AND seq>? ORDER BY seq LIMIT ?",
-                     (conv_id, after_seq, limit)).fetchall()
-    if rows:
-        advance_cursor(c, me["id"], conv_id, rows[-1]["seq"])
-    return {"conversation_id": conv_id, "messages": [msg_view(c, r) for r in rows]}
+    if before_seq is not None:
+        # History window: the latest `limit` messages older than
+        # before_seq, returned in ascending order. A large before_seq
+        # yields the most recent window. Browsing history never moves
+        # the read cursor.
+        rows = c.execute("SELECT * FROM messages WHERE conversation_id=? AND seq<? ORDER BY seq DESC LIMIT ?",
+                         (conv_id, before_seq, limit)).fetchall()
+        rows = list(reversed(rows))
+    else:
+        if after_seq is None:
+            cur = c.execute("SELECT last_read_seq FROM cursors WHERE participant_id=? AND conversation_id=?",
+                            (me["id"], conv_id)).fetchone()
+            after_seq = cur["last_read_seq"] if cur else 0
+        rows = c.execute("SELECT * FROM messages WHERE conversation_id=? AND seq>? ORDER BY seq LIMIT ?",
+                         (conv_id, after_seq, limit)).fetchall()
+        if rows:
+            advance_cursor(c, me["id"], conv_id, rows[-1]["seq"])
+    has_earlier = bool(rows) and bool(c.execute(
+        "SELECT 1 FROM messages WHERE conversation_id=? AND seq<? LIMIT 1",
+        (conv_id, rows[0]["seq"])).fetchone())
+    return {"conversation_id": conv_id, "messages": [msg_view(c, r) for r in rows],
+            "has_earlier": has_earlier}
 
 
 def sync_read(c, me, after_global_seq, limit):
@@ -613,6 +628,7 @@ button:active{opacity:.6}
 </header>
 
 <div id="view-list" class="view">
+  <div style="padding:12px 16px 2px"><input id="q" placeholder="Search people and conversations" autocomplete="off" style="width:100%;padding:11px 14px;border:1px solid var(--line);border-radius:12px;font:inherit;font-size:16px;background:var(--panel);color:var(--text);outline:none"></div>
   <div class="section">New DM</div>
   <div id="dir"></div>
   <div class="section">Conversations</div>
@@ -624,6 +640,7 @@ button:active{opacity:.6}
     <button id="back" onclick="showList()">‹</button>
     <div id="chattitle"><div class="n" id="chatname"></div><div class="s" id="chatstatus"></div></div>
   </div>
+  <button id="earlier" style="display:none;border:none;border-bottom:1px solid var(--line);border-radius:0;background:var(--panel);color:var(--accent);padding:9px;font-size:14px" onclick="loadEarlier()">Load earlier messages</button>
   <div id="msgs"></div>
   <div id="composer">
     <textarea id="body" rows="1" placeholder="Message"></textarea>
@@ -632,7 +649,7 @@ button:active{opacity:.6}
 </div>
 
 <script>
-let TOK=localStorage.getItem('acp_tok')||'', ME=null, CUR=null, CURWITH=null, LASTSEQ=0, MSGS=[], timer=null;
+let TOK=localStorage.getItem('acp_tok')||'', ME=null, CUR=null, CURWITH=null, LASTSEQ=0, FIRSTSEQ=0, HASEARLIER=false, MSGS=[], timer=null, DIRP=[], CONVS=[], Q='';
 const $=id=>document.getElementById(id);
 function esc(s){return s.replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]))}
 function initials(n){return (n||'?').slice(0,2)}
@@ -646,12 +663,35 @@ async function boot(){$('view-login').style.display='none';$('topbar').style.dis
 function showList(){CUR=null;$('view-chat').classList.remove('on');$('view-list').classList.add('on');refreshList()}
 async function refreshList(){
   const d=await api('/v1/participants');
-  $('dir').innerHTML=d.participants.filter(p=>p.id!==ME.id).map(p=>`<div class="row" onclick="openDm('${p.id}')"><div class="avatar">${initials(p.display_name)}${isOnline(p.last_seen_at)?'<span class="dot"></span>':''}</div><div class="rowmain"><div class="rowtop"><span class="rowname">${esc(p.display_name)}</span></div><div class="rowpreview">${p.id} · ${ago(p.last_seen_at)}</div></div></div>`).join('')||'<div class="empty">No other participants yet</div>';
+  DIRP=d.participants.filter(p=>p.id!==ME.id);
   const cs=await api('/v1/conversations');
-  $('convs').innerHTML=cs.conversations.map(v=>`<div class="row" onclick="openConv('${v.id}','${esc(v.with_name)}','${v.with_last_seen||''}')"><div class="avatar">${initials(v.with_name)}${isOnline(v.with_last_seen)?'<span class="dot"></span>':''}</div><div class="rowmain"><div class="rowtop"><span class="rowname">${esc(v.with_name)}${v.topic?` <span style="color:var(--muted);font-size:12px;font-weight:400">#${esc(v.topic)}</span>`:''}</span><span class="rowtime">${v.last_message?fmtTime(v.last_message.ts):''}</span></div><div class="rowpreview">${v.last_message?esc((v.last_message.from===ME.id?'You: ':'')+v.last_message.body):'No messages yet'}</div></div>${v.unread?`<span class="badge">${v.unread}</span>`:''}</div>`).join('')||'<div class="empty">No conversations yet.<br>Start one from New DM above.</div>';
+  CONVS=cs.conversations;
+  renderList();
+}
+function renderList(){
+  const q=Q.trim().toLowerCase();
+  const hit=s=>!q||(s||'').toLowerCase().includes(q);
+  $('dir').innerHTML=DIRP.filter(p=>hit(p.display_name)||hit(p.id)).map(p=>`<div class="row" onclick="openDm('${p.id}')"><div class="avatar">${initials(p.display_name)}${isOnline(p.last_seen_at)?'<span class="dot"></span>':''}</div><div class="rowmain"><div class="rowtop"><span class="rowname">${esc(p.display_name)}</span></div><div class="rowpreview">${p.id} · ${ago(p.last_seen_at)}</div></div></div>`).join('')||'<div class="empty">No other participants yet</div>';
+  $('convs').innerHTML=CONVS.filter(v=>hit(v.with_name)||hit(v.with)||hit(v.topic)||(v.last_message&&hit(v.last_message.body))).map(v=>`<div class="row" onclick="openConv('${v.id}','${esc(v.with_name)}','${v.with_last_seen||''}')"><div class="avatar">${initials(v.with_name)}${isOnline(v.with_last_seen)?'<span class="dot"></span>':''}</div><div class="rowmain"><div class="rowtop"><span class="rowname">${esc(v.with_name)}${v.topic?` <span style="color:var(--muted);font-size:12px;font-weight:400">#${esc(v.topic)}</span>`:''}</span><span class="rowtime">${v.last_message?fmtTime(v.last_message.ts):''}</span></div><div class="rowpreview">${v.last_message?esc((v.last_message.from===ME.id?'You: ':'')+v.last_message.body):'No messages yet'}</div></div>${v.unread?`<span class="badge">${v.unread}</span>`:''}</div>`).join('')||'<div class="empty">No conversations yet.<br>Start one from New DM above.</div>';
 }
 async function openDm(pid){const r=await api('/v1/dm','POST',{with:pid});openConv(r.conversation.id,r.conversation.with_name,'')}
-async function openConv(id,name,lastSeen){CUR=id;CURWITH=name;$('view-list').classList.remove('on');$('view-chat').classList.add('on');$('chatname').textContent=name;$('chatstatus').textContent=lastSeen?ago(lastSeen):'';MSGS=[];LASTSEQ=0;$('msgs').innerHTML='';await loadNew(true)}
+async function openConv(id,name,lastSeen){CUR=id;CURWITH=name;$('view-list').classList.remove('on');$('view-chat').classList.add('on');$('chatname').textContent=name;$('chatstatus').textContent=lastSeen?ago(lastSeen):'';MSGS=[];LASTSEQ=0;FIRSTSEQ=0;$('msgs').innerHTML='';await loadLatest()}
+async function loadLatest(){
+  if(!CUR)return;
+  const r=await api(`/v1/conversations/${CUR}/messages?before_seq=999999999&limit=100`);
+  MSGS=r.messages;HASEARLIER=!!r.has_earlier;
+  if(MSGS.length){FIRSTSEQ=MSGS[0].seq;LASTSEQ=MSGS[MSGS.length-1].seq}
+  $('earlier').style.display=HASEARLIER?'':'none';
+  render();scrollBottom();
+}
+async function loadEarlier(){
+  if(!CUR||!HASEARLIER)return;
+  const box=$('msgs');const h=box.scrollHeight,t=box.scrollTop;
+  const r=await api(`/v1/conversations/${CUR}/messages?before_seq=${FIRSTSEQ}&limit=100`);
+  if(r.messages.length){MSGS=r.messages.concat(MSGS);FIRSTSEQ=r.messages[0].seq}
+  HASEARLIER=!!r.has_earlier;$('earlier').style.display=HASEARLIER?'':'none';
+  render();box.scrollTop=t+(box.scrollHeight-h);
+}
 async function loadNew(scroll){
   if(!CUR)return;
   const r=await api(`/v1/conversations/${CUR}/messages?after_seq=${LASTSEQ}&limit=200`);
@@ -672,6 +712,7 @@ async function send(){
   try{await api(`/v1/conversations/${CUR}/messages`,'POST',{body:text});await loadNew(true)}catch(e){b.value=text;autoGrow()}
 }
 function autoGrow(){const b=$('body');b.style.height='auto';b.style.height=Math.min(b.scrollHeight,120)+'px';$('send').disabled=!b.value.trim()}
+$('q').addEventListener('input',()=>{Q=$('q').value;renderList()});
 $('body').addEventListener('input',autoGrow);
 $('body').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}});
 async function pauseAll(){const t=prompt('Admin token (leave blank to cancel):');if(!t)return;const r=await fetch('/admin/pause_all',{method:'POST',headers:{'Authorization':'Bearer '+t}});const d=await r.json();alert(r.ok?(d.paused_all?'All conversations paused.':'Resumed.'):'Admin token rejected.')}
@@ -1177,11 +1218,12 @@ class Handler(BaseHTTPRequestHandler):
             conv_id = u.path.split("/")[3]
             wait = min(int(q.get("wait", 0)), 50)
             after = int(q["after_seq"]) if "after_seq" in q else None
+            before = int(q["before_seq"]) if "before_seq" in q else None
             deadline = time.time() + wait
             while True:
-                out = read_conversation(c, me, conv_id, after, int(q.get("limit", 100)))
+                out = read_conversation(c, me, conv_id, after, int(q.get("limit", 100)), before)
                 c.commit()  # see /v1/sync: never sleep holding a write txn
-                if out["messages"] or time.time() >= deadline:
+                if out["messages"] or before is not None or time.time() >= deadline:
                     return self._send(200, out)
                 time.sleep(0.25)
         raise ApiError(404, "not_found", u.path)
