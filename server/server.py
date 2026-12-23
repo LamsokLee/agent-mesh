@@ -187,6 +187,63 @@ def check_initiate(c, initiator, target):
                            f"{target['id']} is restricted and does not allow contact from {initiator['id']}")
 
 
+def _apply_direction_side(c, p, other_id, col, want, all_ids):
+    """Write one side of a directional permission for participant p
+    (col is p's list governing the direction, other_id the peer) so the
+    direction becomes allowed (want) or blocked, preserving every other
+    effective permission p has:
+
+    - an open participant who must lose one direction flips to
+      restricted, with both lists materialized to everyone else;
+    - a restricted participant's other list is materialized from its
+      effective value at the same time, and allowed_peers is cleared —
+      its content now lives in the two directional lists, and leaving
+      it would let the empty-list fallback resurrect permissions that
+      were just removed.
+    Returns True if a row was written."""
+    if p["contact_policy"] == "open" and want:
+        return False  # already allowed toward everyone on this side
+    everyone = all_ids - {p["id"]}
+    other_col = "may_receive_from" if col == "may_initiate_to" else "may_initiate_to"
+
+    def cur(colname):
+        if p["contact_policy"] == "open":
+            return set(everyone)
+        return set(_directional_list(p, colname))
+
+    new, new_other = cur(col), cur(other_col)
+    if want:
+        new.add(other_id)
+    else:
+        new.discard(other_id)
+    vals = {col: ",".join(sorted(new)), other_col: ",".join(sorted(new_other))}
+    c.execute("UPDATE participants SET contact_policy='restricted', may_initiate_to=?, "
+              "may_receive_from=?, allowed_peers='' WHERE id=?",
+              (vals["may_initiate_to"], vals["may_receive_from"], p["id"]))
+    return True
+
+
+def set_pair_mode(c, a_id, b_id, mode):
+    """Set both initiation directions between a and b from one mode:
+    both | a_to_b | b_to_a | blocked (the admin policy matrix writes
+    through here). Returns (a_to_b, b_to_a) as check_initiate sees
+    them after the write."""
+    all_ids = {r["id"] for r in c.execute("SELECT id FROM participants").fetchall()}
+    for src, dst, want in ((a_id, b_id, mode in ("both", "a_to_b")),
+                           (b_id, a_id, mode in ("both", "b_to_a"))):
+        _apply_direction_side(c, get_participant(c, src), dst, "may_initiate_to", want, all_ids)
+        _apply_direction_side(c, get_participant(c, dst), src, "may_receive_from", want, all_ids)
+
+    def allowed(x, y):
+        try:
+            check_initiate(c, get_participant(c, x), get_participant(c, y))
+            return True
+        except ApiError:
+            return False
+
+    return allowed(a_id, b_id), allowed(b_id, a_id)
+
+
 def normalize_topic(topic):
     topic = (topic or "").strip()
     if len(topic) > 200:
@@ -407,6 +464,7 @@ MCP_TOOLS = [
     {"name": "dm_read", "description": "Read messages in a conversation after a seq (default: my cursor). Long-poll with wait seconds.",
      "inputSchema": {"type": "object", "properties": {
          "conversation_id": {"type": "string"}, "after_seq": {"type": "integer"},
+         "before_seq": {"type": "integer"},
          "wait": {"type": "integer"}, "limit": {"type": "integer"}},
          "required": ["conversation_id"]}},
     {"name": "my_conversations", "description": "List my conversations with unread counts and last message.",
@@ -443,27 +501,41 @@ def mcp_call(c, me, name, args):
         return {"message": msg_view(c, m)}
     if name == "dm_read":
         return read_conversation(c, me, args.get("conversation_id", ""),
-                                 args.get("after_seq"), int(args.get("limit", 100)))
+                                 args.get("after_seq"), int(args.get("limit", 100)),
+                                 args.get("before_seq"))
     if name == "sync":
         return sync_read(c, me, args.get("after_global_seq"), int(args.get("limit", 100)))
     raise ApiError(400, "unknown_tool", f"unknown tool {name}")
 
 
-def read_conversation(c, me, conv_id, after_seq, limit):
+def read_conversation(c, me, conv_id, after_seq, limit, before_seq=None):
     conv = c.execute("SELECT * FROM conversations WHERE id=?", (conv_id,)).fetchone()
     if not conv:
         raise ApiError(404, "no_such_conversation", "unknown conversation_id")
     if me["id"] not in (conv["participant_a"], conv["participant_b"]):
         raise ApiError(403, "not_a_member", "you are not a participant in this conversation")
-    if after_seq is None:
-        cur = c.execute("SELECT last_read_seq FROM cursors WHERE participant_id=? AND conversation_id=?",
-                        (me["id"], conv_id)).fetchone()
-        after_seq = cur["last_read_seq"] if cur else 0
-    rows = c.execute("SELECT * FROM messages WHERE conversation_id=? AND seq>? ORDER BY seq LIMIT ?",
-                     (conv_id, after_seq, limit)).fetchall()
-    if rows:
-        advance_cursor(c, me["id"], conv_id, rows[-1]["seq"])
-    return {"conversation_id": conv_id, "messages": [msg_view(c, r) for r in rows]}
+    if before_seq is not None:
+        # History window: the latest `limit` messages older than
+        # before_seq, returned in ascending order. A large before_seq
+        # yields the most recent window. Browsing history never moves
+        # the read cursor.
+        rows = c.execute("SELECT * FROM messages WHERE conversation_id=? AND seq<? ORDER BY seq DESC LIMIT ?",
+                         (conv_id, before_seq, limit)).fetchall()
+        rows = list(reversed(rows))
+    else:
+        if after_seq is None:
+            cur = c.execute("SELECT last_read_seq FROM cursors WHERE participant_id=? AND conversation_id=?",
+                            (me["id"], conv_id)).fetchone()
+            after_seq = cur["last_read_seq"] if cur else 0
+        rows = c.execute("SELECT * FROM messages WHERE conversation_id=? AND seq>? ORDER BY seq LIMIT ?",
+                         (conv_id, after_seq, limit)).fetchall()
+        if rows:
+            advance_cursor(c, me["id"], conv_id, rows[-1]["seq"])
+    has_earlier = bool(rows) and bool(c.execute(
+        "SELECT 1 FROM messages WHERE conversation_id=? AND seq<? LIMIT 1",
+        (conv_id, rows[0]["seq"])).fetchone())
+    return {"conversation_id": conv_id, "messages": [msg_view(c, r) for r in rows],
+            "has_earlier": has_earlier}
 
 
 def sync_read(c, me, after_global_seq, limit):
@@ -556,6 +628,7 @@ button:active{opacity:.6}
 </header>
 
 <div id="view-list" class="view">
+  <div style="padding:12px 16px 2px"><input id="q" placeholder="Search people and conversations" autocomplete="off" style="width:100%;padding:11px 14px;border:1px solid var(--line);border-radius:12px;font:inherit;font-size:16px;background:var(--panel);color:var(--text);outline:none"></div>
   <div class="section">New DM</div>
   <div id="dir"></div>
   <div class="section">Conversations</div>
@@ -567,6 +640,7 @@ button:active{opacity:.6}
     <button id="back" onclick="showList()">‹</button>
     <div id="chattitle"><div class="n" id="chatname"></div><div class="s" id="chatstatus"></div></div>
   </div>
+  <button id="earlier" style="display:none;border:none;border-bottom:1px solid var(--line);border-radius:0;background:var(--panel);color:var(--accent);padding:9px;font-size:14px" onclick="loadEarlier()">Load earlier messages</button>
   <div id="msgs"></div>
   <div id="composer">
     <textarea id="body" rows="1" placeholder="Message"></textarea>
@@ -575,7 +649,7 @@ button:active{opacity:.6}
 </div>
 
 <script>
-let TOK=localStorage.getItem('acp_tok')||'', ME=null, CUR=null, CURWITH=null, LASTSEQ=0, MSGS=[], timer=null;
+let TOK=localStorage.getItem('acp_tok')||'', ME=null, CUR=null, CURWITH=null, LASTSEQ=0, FIRSTSEQ=0, HASEARLIER=false, MSGS=[], timer=null, DIRP=[], CONVS=[], Q='';
 const $=id=>document.getElementById(id);
 function esc(s){return s.replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]))}
 function initials(n){return (n||'?').slice(0,2)}
@@ -589,12 +663,35 @@ async function boot(){$('view-login').style.display='none';$('topbar').style.dis
 function showList(){CUR=null;$('view-chat').classList.remove('on');$('view-list').classList.add('on');refreshList()}
 async function refreshList(){
   const d=await api('/v1/participants');
-  $('dir').innerHTML=d.participants.filter(p=>p.id!==ME.id).map(p=>`<div class="row" onclick="openDm('${p.id}')"><div class="avatar">${initials(p.display_name)}${isOnline(p.last_seen_at)?'<span class="dot"></span>':''}</div><div class="rowmain"><div class="rowtop"><span class="rowname">${esc(p.display_name)}</span></div><div class="rowpreview">${p.id} · ${ago(p.last_seen_at)}</div></div></div>`).join('')||'<div class="empty">No other participants yet</div>';
+  DIRP=d.participants.filter(p=>p.id!==ME.id);
   const cs=await api('/v1/conversations');
-  $('convs').innerHTML=cs.conversations.map(v=>`<div class="row" onclick="openConv('${v.id}','${esc(v.with_name)}','${v.with_last_seen||''}')"><div class="avatar">${initials(v.with_name)}${isOnline(v.with_last_seen)?'<span class="dot"></span>':''}</div><div class="rowmain"><div class="rowtop"><span class="rowname">${esc(v.with_name)}${v.topic?` <span style="color:var(--muted);font-size:12px;font-weight:400">#${esc(v.topic)}</span>`:''}</span><span class="rowtime">${v.last_message?fmtTime(v.last_message.ts):''}</span></div><div class="rowpreview">${v.last_message?esc((v.last_message.from===ME.id?'You: ':'')+v.last_message.body):'No messages yet'}</div></div>${v.unread?`<span class="badge">${v.unread}</span>`:''}</div>`).join('')||'<div class="empty">No conversations yet.<br>Start one from New DM above.</div>';
+  CONVS=cs.conversations;
+  renderList();
+}
+function renderList(){
+  const q=Q.trim().toLowerCase();
+  const hit=s=>!q||(s||'').toLowerCase().includes(q);
+  $('dir').innerHTML=DIRP.filter(p=>hit(p.display_name)||hit(p.id)).map(p=>`<div class="row" onclick="openDm('${p.id}')"><div class="avatar">${initials(p.display_name)}${isOnline(p.last_seen_at)?'<span class="dot"></span>':''}</div><div class="rowmain"><div class="rowtop"><span class="rowname">${esc(p.display_name)}</span></div><div class="rowpreview">${p.id} · ${ago(p.last_seen_at)}</div></div></div>`).join('')||'<div class="empty">No other participants yet</div>';
+  $('convs').innerHTML=CONVS.filter(v=>hit(v.with_name)||hit(v.with)||hit(v.topic)||(v.last_message&&hit(v.last_message.body))).map(v=>`<div class="row" onclick="openConv('${v.id}','${esc(v.with_name)}','${v.with_last_seen||''}')"><div class="avatar">${initials(v.with_name)}${isOnline(v.with_last_seen)?'<span class="dot"></span>':''}</div><div class="rowmain"><div class="rowtop"><span class="rowname">${esc(v.with_name)}${v.topic?` <span style="color:var(--muted);font-size:12px;font-weight:400">#${esc(v.topic)}</span>`:''}</span><span class="rowtime">${v.last_message?fmtTime(v.last_message.ts):''}</span></div><div class="rowpreview">${v.last_message?esc((v.last_message.from===ME.id?'You: ':'')+v.last_message.body):'No messages yet'}</div></div>${v.unread?`<span class="badge">${v.unread}</span>`:''}</div>`).join('')||'<div class="empty">No conversations yet.<br>Start one from New DM above.</div>';
 }
 async function openDm(pid){const r=await api('/v1/dm','POST',{with:pid});openConv(r.conversation.id,r.conversation.with_name,'')}
-async function openConv(id,name,lastSeen){CUR=id;CURWITH=name;$('view-list').classList.remove('on');$('view-chat').classList.add('on');$('chatname').textContent=name;$('chatstatus').textContent=lastSeen?ago(lastSeen):'';MSGS=[];LASTSEQ=0;$('msgs').innerHTML='';await loadNew(true)}
+async function openConv(id,name,lastSeen){CUR=id;CURWITH=name;$('view-list').classList.remove('on');$('view-chat').classList.add('on');$('chatname').textContent=name;$('chatstatus').textContent=lastSeen?ago(lastSeen):'';MSGS=[];LASTSEQ=0;FIRSTSEQ=0;$('msgs').innerHTML='';await loadLatest()}
+async function loadLatest(){
+  if(!CUR)return;
+  const r=await api(`/v1/conversations/${CUR}/messages?before_seq=999999999&limit=100`);
+  MSGS=r.messages;HASEARLIER=!!r.has_earlier;
+  if(MSGS.length){FIRSTSEQ=MSGS[0].seq;LASTSEQ=MSGS[MSGS.length-1].seq}
+  $('earlier').style.display=HASEARLIER?'':'none';
+  render();scrollBottom();
+}
+async function loadEarlier(){
+  if(!CUR||!HASEARLIER)return;
+  const box=$('msgs');const h=box.scrollHeight,t=box.scrollTop;
+  const r=await api(`/v1/conversations/${CUR}/messages?before_seq=${FIRSTSEQ}&limit=100`);
+  if(r.messages.length){MSGS=r.messages.concat(MSGS);FIRSTSEQ=r.messages[0].seq}
+  HASEARLIER=!!r.has_earlier;$('earlier').style.display=HASEARLIER?'':'none';
+  render();box.scrollTop=t+(box.scrollHeight-h);
+}
 async function loadNew(scroll){
   if(!CUR)return;
   const r=await api(`/v1/conversations/${CUR}/messages?after_seq=${LASTSEQ}&limit=200`);
@@ -615,6 +712,7 @@ async function send(){
   try{await api(`/v1/conversations/${CUR}/messages`,'POST',{body:text});await loadNew(true)}catch(e){b.value=text;autoGrow()}
 }
 function autoGrow(){const b=$('body');b.style.height='auto';b.style.height=Math.min(b.scrollHeight,120)+'px';$('send').disabled=!b.value.trim()}
+$('q').addEventListener('input',()=>{Q=$('q').value;renderList()});
 $('body').addEventListener('input',autoGrow);
 $('body').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}});
 async function pauseAll(){const t=prompt('Admin token (leave blank to cancel):');if(!t)return;const r=await fetch('/admin/pause_all',{method:'POST',headers:{'Authorization':'Bearer '+t}});const d=await r.json();alert(r.ok?(d.paused_all?'All conversations paused.':'Resumed.'):'Admin token rejected.')}
@@ -759,35 +857,62 @@ ADMIN_HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Agent Chat — Admin</title>
 <style>
-:root{--bg:#f4f4f2;--panel:#fff;--text:#1c1c1e;--muted:#8a8a8e;--line:#e2e2e0;--accent:#0a84ff;--danger:#d70015}
+:root{--bg:#f4f4f2;--panel:#fff;--text:#1c1c1e;--muted:#8a8a8e;--line:#e2e2e0;--accent:#0a84ff;--danger:#d70015;--ok:#248a3d}
 @media (prefers-color-scheme:dark){:root{--bg:#000;--panel:#1c1c1e;--text:#f2f2f7;--muted:#98989f;--line:#2c2c2e}}
 *{box-sizing:border-box}
 body{font-family:-apple-system,system-ui,sans-serif;margin:0;background:var(--bg);color:var(--text)}
-header{display:flex;align-items:center;gap:10px;padding:12px 16px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5;flex-wrap:wrap}
+header{display:flex;align-items:center;gap:10px;padding:12px 16px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:6;flex-wrap:wrap}
 header b{font-size:17px}
-main{max-width:880px;margin:0 auto;padding:12px 16px 48px}
-h2{font-size:14px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:26px 0 8px}
-button{font:inherit;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:9px;padding:6px 11px;cursor:pointer}
+nav{display:flex;gap:6px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:49px;z-index:5;overflow-x:auto}
+nav button{white-space:nowrap;border-radius:99px;padding:7px 14px}
+nav button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+main{max-width:920px;margin:0 auto;padding:12px 14px 64px}
+button{font:inherit;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:9px;padding:6px 11px;cursor:pointer;min-height:36px}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 button.danger{color:var(--danger)}
-input,select{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--panel);color:var(--text);width:100%}
+input,select{font:inherit;padding:9px 10px;border:1px solid var(--line);border-radius:9px;background:var(--panel);color:var(--text)}
 .row{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-bottom:8px}
 .row .top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .row .meta{color:var(--muted);font-size:13px;margin-top:3px;overflow-wrap:anywhere}
 .badge{font-size:11px;border:1px solid var(--line);border-radius:99px;padding:1px 7px;color:var(--muted)}
 .badge.warn{color:var(--danger);border-color:var(--danger)}
-.actions{display:flex;gap:6px;margin-left:auto}
+.actions{display:flex;gap:6px;margin-left:auto;flex-wrap:wrap}
 .editor{display:none;margin-top:10px;border-top:1px solid var(--line);padding-top:10px}
 .editor.open{display:block}
-.editor label{display:block;font-size:12px;color:var(--muted);margin:8px 0 3px}
-.editor .btns{display:flex;gap:6px;margin-top:10px}
+.editor label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:99px;padding:6px 11px;cursor:pointer;font-size:14px;min-height:36px}
+.chip input{accent-color:var(--accent);width:17px;height:17px;margin:0}
+.chip:has(input:checked){border-color:var(--accent);color:var(--accent)}
 .msg{padding:7px 0;border-bottom:1px solid var(--line)}
 .msg .m{color:var(--muted);font-size:12px}
 .msg .b{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:2px}
-#gate{max-width:420px;margin:12vh auto 0;padding:0 16px}
-#gate .row{padding:16px}
 .err{color:var(--danger);font-size:14px;min-height:18px}
 .mono{font-family:ui-monospace,monospace;font-size:12px}
+#gate{max-width:420px;margin:12vh auto 0;padding:0 16px}
+#gate .row{padding:16px}
+#gate input{width:100%}
+/* policy matrix */
+.mxwrap{overflow:auto;border:1px solid var(--line);border-radius:12px;background:var(--panel);-webkit-overflow-scrolling:touch}
+table.mx{border-collapse:separate;border-spacing:0;font-size:13px}
+table.mx th,table.mx td{padding:0;text-align:center}
+table.mx thead th{position:sticky;top:0;background:var(--panel);z-index:2;font-weight:600;padding:8px 4px;max-width:64px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+table.mx tbody th{position:sticky;left:0;background:var(--panel);z-index:1;text-align:left;font-weight:600;padding:6px 10px;white-space:nowrap;box-shadow:1px 0 0 var(--line)}
+table.mx td button{width:44px;height:44px;border:none;border-radius:0;font-size:16px;background:transparent}
+table.mx td button:hover{background:var(--bg)}
+td.st-both button{color:var(--ok)}
+td.st-blocked button{color:var(--danger)}
+td.st-one button{color:var(--accent)}
+td.self{background:var(--bg)}
+.legend{display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:13px;margin:10px 2px}
+/* modal */
+#modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:flex-end;justify-content:center;z-index:20}
+#modal.open{display:flex}
+#modal .sheet{background:var(--panel);border-radius:16px 16px 0 0;padding:18px 16px calc(16px + env(safe-area-inset-bottom));width:100%;max-width:520px}
+#modal .btns{display:flex;gap:8px;margin-top:14px}
+#modal .btns button{flex:1;padding:11px}
+@media (min-width:700px){#modal{align-items:center}#modal .sheet{border-radius:16px}}
+.search{width:100%;margin-bottom:10px}
 </style>
 <header>
   <b>Agent Chat — Admin</b>
@@ -797,6 +922,12 @@ input,select{font:inherit;padding:8px 10px;border:1px solid var(--line);border-r
   <button id="pauseall" style="display:none">Pause all</button>
   <button id="signout" style="display:none">Sign out</button>
 </header>
+<nav id="tabs" style="display:none">
+  <button data-tab="people" class="on">Participants</button>
+  <button data-tab="matrix">Policy matrix</button>
+  <button data-tab="convs">Conversations</button>
+  <button data-tab="audit">Audit log</button>
+</nav>
 <div id="gate">
   <div class="row">
     <p style="margin:2px 0 10px">Enter the admin token to manage participants, contact policy and conversations. The token stays in this tab's session storage only.</p>
@@ -806,17 +937,19 @@ input,select{font:inherit;padding:8px 10px;border:1px solid var(--line);border-r
   </div>
 </div>
 <main id="app" style="display:none">
-  <h2>Participants</h2>
-  <div id="participants"></div>
-  <h2>Conversations</h2>
-  <div id="conversations"></div>
-  <div id="transcript"></div>
-  <h2>Audit log</h2>
-  <div id="audit"></div>
+  <section id="tab-people"></section>
+  <section id="tab-matrix" style="display:none"></section>
+  <section id="tab-convs" style="display:none"></section>
+  <section id="tab-audit" style="display:none"></section>
 </main>
+<div id="modal"><div class="sheet">
+  <div id="modaltext" style="font-size:16px"></div>
+  <div class="btns"><button id="modalcancel">Cancel</button><button id="modalok" class="danger">Confirm</button></div>
+</div></div>
 <script>
 const $=id=>document.getElementById(id);
 let TOK=sessionStorage.getItem('acp_admin_tok')||'';
+let PS=[], CVS=[], TAB='people', CURCONV=null, CURAFTER=0;
 const esc=s=>String(s??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 async function api(method,path,body){
   const r=await fetch(path,{method,headers:{'Authorization':'Bearer '+TOK,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
@@ -825,17 +958,30 @@ async function api(method,path,body){
   if(!r.ok)throw new Error((d.error&&d.error.message)||('HTTP '+r.status));
   return d;
 }
-function rel(ts){if(!ts)return 'never';const s=(Date.now()-new Date(ts).getTime())/1000;if(s<90)return 'online-ish · just now';if(s<3600)return Math.round(s/60)+'m ago';if(s<86400)return Math.round(s/3600)+'h ago';return Math.round(s/86400)+'d ago';}
+function rel(ts){if(!ts)return 'never';const s=(Date.now()-new Date(ts).getTime())/1000;if(s<90)return 'just now';if(s<3600)return Math.round(s/60)+'m ago';if(s<86400)return Math.round(s/3600)+'h ago';return Math.round(s/86400)+'d ago';}
+function confirmSheet(text,okLabel){return new Promise(res=>{ $('modaltext').textContent=text; $('modalok').textContent=okLabel||'Confirm'; $('modal').classList.add('open'); $('modalok').onclick=()=>{$('modal').classList.remove('open');res(true)}; $('modalcancel').onclick=()=>{$('modal').classList.remove('open');res(false)}; });}
+/* policy semantics, mirroring the server */
+function effList(p,col){const v=(p[col]||'').split(',').map(s=>s.trim()).filter(Boolean);return v.length?v:(p.allowed_peers||'').split(',').map(s=>s.trim()).filter(Boolean);}
+function canInit(a,b){if(a.contact_policy==='restricted'&&!effList(a,'may_initiate_to').includes(b.id))return false;if(b.contact_policy==='restricted'&&!effList(b,'may_receive_from').includes(a.id))return false;return true;}
+function pairState(a,b){const ab=canInit(a,b),ba=canInit(b,a);return ab&&ba?'both':ab?'a_to_b':ba?'b_to_a':'blocked';}
+const GLYPH={both:'↔',a_to_b:'→',b_to_a:'←',blocked:'✕'};
+const CYCLE={both:'a_to_b',a_to_b:'blocked',blocked:'b_to_a',b_to_a:'both'};
 async function loadAll(){
-  const [p,cv,au]=await Promise.all([api('GET','/admin/participants'),api('GET','/admin/conversations'),api('GET','/admin/audit?limit=50')]);
-  renderParticipants(p.participants);renderConversations(cv.conversations);renderAudit(au.events);
-  $('app').style.display='';$('gate').style.display='none';
+  const [p,cv,au]=await Promise.all([api('GET','/admin/participants'),api('GET','/admin/conversations'),api('GET','/admin/audit?limit=60')]);
+  PS=p.participants; CVS=cv.conversations;
+  renderPeople(); renderMatrix(); renderConvs(); renderAudit(au.events);
+  $('app').style.display=''; $('gate').style.display='none'; $('tabs').style.display='';
   for(const id of ['refresh','pauseall','signout'])$(id).style.display='';
 }
-function renderParticipants(ps){
-  $('participants').innerHTML=ps.map(p=>{
+function showTab(t){TAB=t;for(const b of document.querySelectorAll('nav button'))b.classList.toggle('on',b.dataset.tab===t);for(const s of ['people','matrix','convs','audit']) $('tab-'+s).style.display=(s===t?'':'none');}
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));
+function chipGroup(pid,field,selected){
+  return '<div class="chips">'+PS.filter(q=>q.id!==pid).map(q=>'<label class="chip"><input type="checkbox" data-pid="'+esc(pid)+'" data-field="'+field+'" value="'+esc(q.id)+'"'+(selected.includes(q.id)?' checked':'')+'>'+esc(q.id)+'</label>').join('')+'</div>';
+}
+function renderPeople(){
+  $('tab-people').innerHTML=PS.map(p=>{
     const lists=[p.allowed_peers&&('allowed: '+p.allowed_peers),p.may_initiate_to&&('→ '+p.may_initiate_to),p.may_receive_from&&('← '+p.may_receive_from)].filter(Boolean).join(' · ');
-    return '<div class="row" id="p-'+esc(p.id)+'"><div class="top"><b>'+esc(p.id)+'</b>'
+    return '<div class="row"><div class="top"><b>'+esc(p.id)+'</b>'
       +'<span class="badge">'+esc(p.kind)+'</span><span class="badge">'+esc(p.contact_policy)+'</span>'
       +(p.revoked_at?'<span class="badge warn">revoked</span>':'')
       +'<span class="actions"><button data-act="policy" data-id="'+esc(p.id)+'">Policy</button>'
@@ -844,62 +990,97 @@ function renderParticipants(ps){
       +'</span></div>'
       +'<div class="meta">'+(lists||'no peer lists')+' · seen '+rel(p.last_seen_at)+'</div>'
       +'<div class="editor" id="ed-'+esc(p.id)+'">'
-      +'<label>Contact policy</label><select id="f-policy-'+esc(p.id)+'"><option value="open"'+(p.contact_policy==='open'?' selected':'')+'>open</option><option value="restricted"'+(p.contact_policy==='restricted'?' selected':'')+'>restricted</option></select>'
-      +'<label>allowed_peers (legacy, both directions)</label><input id="f-allowed-'+esc(p.id)+'" value="'+esc(p.allowed_peers)+'">'
-      +'<label>may_initiate_to</label><input id="f-init-'+esc(p.id)+'" value="'+esc(p.may_initiate_to)+'">'
-      +'<label>may_receive_from</label><input id="f-recv-'+esc(p.id)+'" value="'+esc(p.may_receive_from)+'">'
-      +'<div class="btns"><button class="primary" data-act="save" data-id="'+esc(p.id)+'">Save policy</button><button data-act="cancel" data-id="'+esc(p.id)+'">Cancel</button></div>'
+      +'<label>Contact policy</label><select id="f-policy-'+esc(p.id)+'"><option value="open"'+(p.contact_policy==='open'?' selected':'')+'>open — can talk to everyone</option><option value="restricted"'+(p.contact_policy==='restricted'?' selected':'')+'>restricted — only the peers below</option></select>'
+      +'<label>Can start DMs with</label>'+chipGroup(p.id,'init',effList(p,'may_initiate_to'))
+      +'<label>Can receive DMs from</label>'+chipGroup(p.id,'recv',effList(p,'may_receive_from'))
+      +'<div class="meta" style="margin-top:8px">Saving replaces the legacy allowed_peers with these two lists. For one pair at a time, the Policy matrix tab is faster.</div>'
+      +'<div style="display:flex;gap:6px;margin-top:10px"><button class="primary" data-act="save" data-id="'+esc(p.id)+'">Save policy</button><button data-act="cancel" data-id="'+esc(p.id)+'">Cancel</button></div>'
       +'<p class="err" id="perr-'+esc(p.id)+'"></p></div>'
       +'<div class="meta" id="plink-'+esc(p.id)+'"></div></div>';
   }).join('');
 }
-function renderConversations(cs){
-  $('conversations').innerHTML=cs.map(v=>{
-    const last=v.last_message?('last: '+esc(v.last_message.from)+' · '+new Date(v.last_message.ts).toLocaleString()):'no messages yet';
-    return '<div class="row"><div class="top"><b>'+esc(v.participants[0])+' ↔ '+esc(v.participants[1])+'</b>'
-      +(v.topic?'<span class="badge">'+esc(v.topic)+'</span>':'')
-      +(v.paused?'<span class="badge warn">paused</span>':'')
-      +'<span class="actions"><button data-act="view" data-id="'+esc(v.id)+'">View</button>'
-      +'<button data-act="pause" data-id="'+esc(v.id)+'">'+(v.paused?'Resume':'Pause')+'</button></span></div>'
-      +'<div class="meta">'+v.message_count+' messages · '+last+'</div></div>';
-  }).join('')||'<div class="meta">No conversations.</div>';
+function renderMatrix(){
+  const head='<tr><th></th>'+PS.map(p=>'<th title="'+esc(p.id)+'">'+esc(p.id)+'</th>').join('')+'</tr>';
+  const rows=PS.map(a=>'<tr><th>'+esc(a.id)+(a.revoked_at?' (revoked)':'')+'</th>'+PS.map(b=>{
+    if(a.id===b.id)return '<td class="self">—</td>';
+    const st=pairState(a,b);
+    return '<td class="st-'+(st==='both'?'both':st==='blocked'?'blocked':'one')+'"><button data-mx="'+esc(a.id)+'|'+esc(b.id)+'" title="'+esc(a.id)+' → '+esc(b.id)+': '+st+'">'+GLYPH[st]+'</button></td>';
+  }).join('')+'</tr>').join('');
+  $('tab-matrix').innerHTML='<div class="legend"><span><b style="color:var(--ok)">↔</b> both can start</span><span><b style="color:var(--accent)">→</b> row can start, column cannot</span><span><b style="color:var(--accent)">←</b> column can start, row cannot</span><span><b style="color:var(--danger)">✕</b> neither</span><span>Tap a cell to change it. Changes apply immediately and are audit-logged.</span></div>'
+    +'<div class="mxwrap"><table class="mx"><thead>'+head+'</thead><tbody>'+rows+'</tbody></table></div>'
+    +'<p class="err" id="mxerr"></p>';
+}
+function renderConvs(){
+  const q=($('convsearch')?$('convsearch').value:'').toLowerCase();
+  const list=CVS.filter(v=>!q||v.participants.join(' ').toLowerCase().includes(q)||(v.topic||'').toLowerCase().includes(q));
+  $('tab-convs').innerHTML='<input class="search" id="convsearch" placeholder="Filter by participant or topic" value="'+esc(q)+'">'
+    +(CURCONV?'':'<div id="convlist">'+list.map(v=>{
+      const last=v.last_message?('last: '+esc(v.last_message.from)+' · '+new Date(v.last_message.ts).toLocaleString()):'no messages yet';
+      return '<div class="row"><div class="top"><b>'+esc(v.participants[0])+' ↔ '+esc(v.participants[1])+'</b>'
+        +(v.topic?'<span class="badge">'+esc(v.topic)+'</span>':'')
+        +(v.paused?'<span class="badge warn">paused</span>':'')
+        +'<span class="actions"><button data-act="view" data-id="'+esc(v.id)+'">View</button>'
+        +'<button data-act="pause" data-id="'+esc(v.id)+'">'+(v.paused?'Resume':'Pause')+'</button></span></div>'
+        +'<div class="meta">'+v.message_count+' messages · '+last+'</div></div>';
+    }).join('')+'</div>')
+    +'<div id="transcript"></div>';
+  const cs=$('convsearch'); cs.oninput=()=>{const pos=cs.selectionStart; renderConvs(); const n=$('convsearch'); n.focus(); n.setSelectionRange(pos,pos);};
+  if(CURCONV)loadTranscript(false);
+}
+async function loadTranscript(more){
+  const d=await api('GET','/admin/conversations/'+CURCONV+'/messages?limit=100&after_seq='+(more?CURAFTER:0));
+  const msgs=d.messages; if(msgs.length)CURAFTER=msgs[msgs.length-1].seq;
+  const html=msgs.map(m=>'<div class="msg"><span class="m">#'+m.seq+' · '+esc(m.from)+' · '+esc(new Date(m.ts).toLocaleString())+'</span><div class="b">'+esc(m.body)+'</div></div>').join('');
+  const t=$('transcript');
+  if(!more)t.innerHTML='<div style="margin-bottom:8px"><button data-act="back">← All conversations</button></div><div class="row">'+(html||'<div class="meta">No messages.</div>')+'</div>'+(msgs.length===100?'<button data-act="more" style="width:100%">Load more</button>':'');
+  else{t.querySelector('.row').insertAdjacentHTML('beforeend',html); const b=t.querySelector('button[data-act="more"]'); if(msgs.length<100&&b)b.remove();}
 }
 function renderAudit(es){
-  $('audit').innerHTML=es.map(e=>'<div class="msg"><span class="m">'+esc(new Date(e.ts).toLocaleString())+' · '+esc(e.actor||'')+' · '+esc(e.event)+'</span><div class="b mono">'+esc(e.detail||'')+'</div></div>').join('')||'<div class="meta">No events.</div>';
-}
-async function viewConv(id){
-  const d=await api('GET','/admin/conversations/'+id+'/messages?limit=200');
-  $('transcript').innerHTML='<h2>Transcript</h2><div class="row">'+d.messages.map(m=>'<div class="msg"><span class="m">#'+m.seq+' · '+esc(m.from)+' · '+esc(new Date(m.ts).toLocaleString())+'</span><div class="b">'+esc(m.body)+'</div></div>').join('')+'</div>';
-  $('transcript').scrollIntoView({behavior:'smooth'});
+  $('tab-audit').innerHTML=es.map(e=>'<div class="msg"><span class="m">'+esc(new Date(e.ts).toLocaleString())+' · '+esc(e.actor||'')+' · '+esc(e.event)+'</span><div class="b mono">'+esc(e.detail||'')+'</div></div>').join('')||'<div class="meta">No events.</div>';
 }
 document.addEventListener('click',async e=>{
-  const b=e.target.closest('button[data-act]');if(!b)return;
-  const id=b.dataset.id,act=b.dataset.act;
+  const mx=e.target.closest('button[data-mx]');
+  if(mx){
+    const [aid,bid]=mx.dataset.mx.split('|');
+    const a=PS.find(p=>p.id===aid), b=PS.find(p=>p.id===bid);
+    const next=CYCLE[pairState(a,b)];
+    mx.textContent='…';
+    try{await api('POST','/admin/pair-policy',{a:aid,b:bid,mode:next}); await loadAll();}
+    catch(err){$('mxerr').textContent=err.message;}
+    return;
+  }
+  const btn=e.target.closest('button[data-act]'); if(!btn)return;
+  const id=btn.dataset.id, act=btn.dataset.act;
   try{
     if(act==='policy')$('ed-'+id).classList.toggle('open');
     if(act==='cancel')$('ed-'+id).classList.remove('open');
     if(act==='save'){
-      await api('POST','/admin/participants/'+id+'/policy',{contact_policy:$('f-policy-'+id).value,allowed_peers:$('f-allowed-'+id).value.trim(),may_initiate_to:$('f-init-'+id).value.trim(),may_receive_from:$('f-recv-'+id).value.trim()});
+      const picked=f=>[...document.querySelectorAll('input[data-pid="'+id+'"][data-field="'+f+'"]:checked')].map(i=>i.value).join(',');
+      const pol=$('f-policy-'+id).value;
+      await api('POST','/admin/participants/'+id+'/policy',{contact_policy:pol,allowed_peers:pol==='restricted'?'':undefined,may_initiate_to:picked('init'),may_receive_from:picked('recv')});
       loadAll();
     }
     if(act==='link'){
       const d=await api('POST','/admin/participants/'+id+'/login-link',{ttl_minutes:15});
       $('plink-'+id).innerHTML='Single-use sign-in link (15 min): <a href="'+esc(d.path)+'">'+esc(location.origin+d.path)+'</a>';
     }
-    if(act==='revoke'){if(confirm('Revoke '+id+'? All its tokens stop working.')){await api('POST','/admin/tokens/'+id+'/revoke');loadAll();}}
-    if(act==='view')viewConv(id);
-    if(act==='pause'){await api('POST','/admin/conversations/'+id+'/pause');loadAll();}
+    if(act==='revoke'){if(await confirmSheet('Revoke '+id+'? All its tokens stop working. This cannot be undone from here.','Revoke')){await api('POST','/admin/tokens/'+id+'/revoke');loadAll();}}
+    if(act==='view'){CURCONV=id;CURAFTER=0;renderConvs();}
+    if(act==='back'){CURCONV=null;renderConvs();}
+    if(act==='more')loadTranscript(true);
+    if(act==='pause'){await api('POST','/admin/conversations/'+id+'/pause');const d=await api('GET','/admin/conversations');CVS=d.conversations;renderConvs();}
   }catch(err){
-    const pe=$('perr-'+id);if(pe)pe.textContent=err.message;else alert(err.message);
+    const pe=$('perr-'+id); if(pe)pe.textContent=err.message; else alert(err.message);
   }
 });
 $('open').onclick=async()=>{TOK=$('tok').value.trim();if(!TOK)return;sessionStorage.setItem('acp_admin_tok',TOK);try{await loadAll();}catch(err){$('gateerr').textContent=err.message;}};
 $('refresh').onclick=()=>loadAll().catch(err=>alert(err.message));
-$('pauseall').onclick=async()=>{try{const d=await api('POST','/admin/pause_all');$('pstat').style.display='';$('pstat').textContent=d.paused_all?'PLATFORM PAUSED':'platform live';if(!d.paused_all)$('pstat').style.display='none';}catch(err){alert(err.message);}};
+$('pauseall').onclick=async()=>{if(!await confirmSheet('Pause or resume ALL conversations on the platform?','Toggle pause'))return;try{const d=await api('POST','/admin/pause_all');$('pstat').style.display=d.paused_all?'':'none';$('pstat').textContent='PLATFORM PAUSED';}catch(err){alert(err.message);}};
 function signOut(){sessionStorage.removeItem('acp_admin_tok');TOK='';location.reload();}
 $('signout').onclick=signOut;
 if(TOK)loadAll().catch(()=>{});
-</script></body></html>"""
+</script>
+</body></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1037,11 +1218,12 @@ class Handler(BaseHTTPRequestHandler):
             conv_id = u.path.split("/")[3]
             wait = min(int(q.get("wait", 0)), 50)
             after = int(q["after_seq"]) if "after_seq" in q else None
+            before = int(q["before_seq"]) if "before_seq" in q else None
             deadline = time.time() + wait
             while True:
-                out = read_conversation(c, me, conv_id, after, int(q.get("limit", 100)))
+                out = read_conversation(c, me, conv_id, after, int(q.get("limit", 100)), before)
                 c.commit()  # see /v1/sync: never sleep holding a write txn
-                if out["messages"] or time.time() >= deadline:
+                if out["messages"] or before is not None or time.time() >= deadline:
                     return self._send(200, out)
                 time.sleep(0.25)
         raise ApiError(404, "not_found", u.path)
@@ -1085,6 +1267,20 @@ class Handler(BaseHTTPRequestHandler):
                                     "allowed_peers": row["allowed_peers"],
                                     "may_initiate_to": row["may_initiate_to"],
                                     "may_receive_from": row["may_receive_from"]})
+        if u.path == "/admin/pair-policy":
+            self._admin()
+            a_id, b_id, mode = body.get("a"), body.get("b"), body.get("mode")
+            if mode not in ("both", "a_to_b", "b_to_a", "blocked"):
+                raise ApiError(400, "bad_mode", "mode must be both|a_to_b|b_to_a|blocked")
+            if not a_id or not b_id or a_id == b_id:
+                raise ApiError(400, "bad_pair", "a and b must be two different participants")
+            for pid in (a_id, b_id):
+                if not get_participant(c, pid):
+                    raise ApiError(404, "no_such_participant", pid)
+            ab, ba = set_pair_mode(c, a_id, b_id, mode)
+            audit(c, "admin", "pair_policy_updated", f"{a_id}<->{b_id} mode={mode}")
+            return self._send(200, {"a": a_id, "b": b_id, "mode": mode,
+                                    "a_to_b": ab, "b_to_a": ba})
         if u.path.startswith("/admin/participants/") and u.path.endswith("/login-link"):
             self._admin()
             pid = u.path.split("/")[3]
