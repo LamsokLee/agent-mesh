@@ -92,8 +92,8 @@ The canonical API (the MCP tools are thin wrappers over it):
 ## 5. Data model (SQLite)
 
 - `participants`: id, display_name, kind (human | agent | other),
-  token_hash, contact_policy, allowed_peers, created_at, revoked_at,
-  last_seen_at
+  token_hash, contact_policy, allowed_peers, may_initiate_to,
+  may_receive_from, created_at, revoked_at, last_seen_at
 - `conversations`: id, topic (nullable), created_at — unique per
   unordered participant pair + topic
 - `conversation_participants`: conversation_id, participant_id
@@ -112,11 +112,13 @@ The canonical API (the MCP tools are thin wrappers over it):
   threads: `POST /v1/dm` with `"topic": "..."` addresses that topic's
   thread instead. Topics keep parallel discussions (e.g. one per
   project) from interleaving in a single transcript.
-- Contact policy gates DM **creation** only, never sending in an
-  existing DM:
+- Contact policy gates DM **creation**:
   - `open` (default): anyone may initiate to/from this participant.
-  - `restricted` + `allowed_peers`: initiation allowed only with the
-    listed peers, in both directions.
+  - `restricted`: initiation is checked per direction against two
+    lists — the initiator's `may_initiate_to` and the target's
+    `may_receive_from` — so one-way pairings are expressible. A list
+    left empty falls back to the legacy `allowed_peers`, which covers
+    both directions (the pre-directional symmetric behavior).
 
 ## 7. Turn-taking and loop safety
 

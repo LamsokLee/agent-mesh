@@ -59,6 +59,8 @@ def init_db():
             token_hash TEXT NOT NULL,
             contact_policy TEXT NOT NULL DEFAULT 'open',
             allowed_peers TEXT NOT NULL DEFAULT '',
+            may_initiate_to TEXT NOT NULL DEFAULT '',
+            may_receive_from TEXT NOT NULL DEFAULT '',
             last_seen_at TEXT,
             created_at TEXT NOT NULL,
             revoked_at TEXT
@@ -126,6 +128,14 @@ def init_db():
         cols = [r[1] for r in c.execute("PRAGMA table_info(conversations)").fetchall()]
         if "topic" not in cols:
             c.execute("ALTER TABLE conversations ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
+        # migration: directional contact policy — existing DBs get the
+        # two directional lists empty, which the gate reads as "fall
+        # back to allowed_peers for both directions", so every existing
+        # participant keeps exactly its current (symmetric) behavior.
+        pcols = [r[1] for r in c.execute("PRAGMA table_info(participants)").fetchall()]
+        for col in ("may_initiate_to", "may_receive_from"):
+            if col not in pcols:
+                c.execute(f"ALTER TABLE participants ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
 
 
 def audit(c, actor, event, detail=""):
@@ -147,16 +157,34 @@ def get_participant(c, pid):
     return c.execute("SELECT * FROM participants WHERE id=?", (pid,)).fetchone()
 
 
+def _peer_list(raw):
+    return [x.strip() for x in (raw or "").split(",") if x.strip()]
+
+
+def _directional_list(row, column):
+    """Effective peer list for one direction of a restricted participant.
+
+    A non-empty directional column wins; an empty one falls back to the
+    legacy allowed_peers, so pre-directional rows keep their symmetric
+    behavior until an admin sets the directional lists explicitly."""
+    return _peer_list(row[column]) or _peer_list(row["allowed_peers"])
+
+
 def check_initiate(c, initiator, target):
-    """Contact policy gate for creating a NEW dm. Raises ApiError(403)."""
-    for who, other in ((initiator, target), (target, initiator)):
-        if who["contact_policy"] == "restricted":
-            allowed = [x.strip() for x in who["allowed_peers"].split(",") if x.strip()]
-            # 'who' restricted: for initiator side, allowed = who it may initiate to;
-            # for target side, allowed = who may initiate to it.
-            if other["id"] not in allowed:
-                raise ApiError(403, "contact_policy",
-                               f"{who['id']} is restricted and does not allow contact with {other['id']}")
+    """Contact policy gate for creating a NEW dm. Raises ApiError(403).
+
+    Each restricted side is checked against its OWN directional list:
+    the initiator against may_initiate_to, the target against
+    may_receive_from. A one-way pairing (A may open to B, B may not
+    open to A) is expressible by setting the two lists differently."""
+    if initiator["contact_policy"] == "restricted":
+        if target["id"] not in _directional_list(initiator, "may_initiate_to"):
+            raise ApiError(403, "contact_policy",
+                           f"{initiator['id']} is restricted and does not allow initiating contact with {target['id']}")
+    if target["contact_policy"] == "restricted":
+        if initiator["id"] not in _directional_list(target, "may_receive_from"):
+            raise ApiError(403, "contact_policy",
+                           f"{target['id']} is restricted and does not allow contact from {initiator['id']}")
 
 
 def normalize_topic(topic):
@@ -789,11 +817,13 @@ class Handler(BaseHTTPRequestHandler):
             if not pid:
                 raise ApiError(400, "id_required", "participant id required")
             tok = secrets.token_urlsafe(24)
-            c.execute("INSERT INTO participants(id,display_name,kind,token_hash,contact_policy,allowed_peers,created_at)"
-                      " VALUES(?,?,?,?,?,?,?)",
+            c.execute("INSERT INTO participants(id,display_name,kind,token_hash,contact_policy,allowed_peers,may_initiate_to,may_receive_from,created_at)"
+                      " VALUES(?,?,?,?,?,?,?,?,?)",
                       (pid, body.get("display_name") or pid, body.get("kind") or "agent",
                        token_hash(tok), body.get("contact_policy") or "open",
-                       body.get("allowed_peers") or "", now_iso()))
+                       body.get("allowed_peers") or "",
+                       body.get("may_initiate_to") or "",
+                       body.get("may_receive_from") or "", now_iso()))
             audit(c, "admin", "participant_created", pid)
             return self._send(201, {"id": pid, "token": tok})
         if u.path.startswith("/admin/participants/") and u.path.endswith("/login-link"):

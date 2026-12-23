@@ -96,6 +96,22 @@ def main():
         req("POST", "/v1/dm", toks["rover"], {"with": "helper", "body": "hi"}, expect=403)
         req("POST", "/v1/dm", toks["helper"], {"with": "rover", "body": "hi"}, expect=403)
 
+        # directional policy: sender1 may initiate to scribe but receive
+        # from nobody; inbox1 may receive from scribe but initiate to
+        # nobody. Blocked directions are checked BEFORE the allowed
+        # initiation creates the conversation (the gate covers creation;
+        # sends inside an existing conversation are not gated).
+        for pid, init_to, recv_from in [("sender1", "scribe", ""), ("inbox1", "", "scribe")]:
+            _, out = req("POST", "/admin/participants", ADMIN,
+                         {"id": pid, "kind": "agent", "contact_policy": "restricted",
+                          "allowed_peers": "", "may_initiate_to": init_to,
+                          "may_receive_from": recv_from}, expect=201)
+            toks[pid] = out["token"]
+        req("POST", "/v1/dm", toks["scribe"], {"with": "sender1", "body": "hi"}, expect=403)
+        req("POST", "/v1/dm", toks["inbox1"], {"with": "scribe", "body": "hi"}, expect=403)
+        req("POST", "/v1/dm", toks["sender1"], {"with": "scribe", "body": "one-way out"}, expect=201)
+        req("POST", "/v1/dm", toks["scribe"], {"with": "inbox1", "body": "one-way in"}, expect=201)
+
         # any-pair: rover initiates a brand-new DM to scribe, scribe discovers it via sync
         code, out3 = req("POST", "/v1/dm", toks["rover"],
                          {"with": "scribe", "body": "hi scribe, from rover"}, expect=201)
