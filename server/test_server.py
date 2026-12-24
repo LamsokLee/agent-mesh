@@ -271,6 +271,7 @@ def main():
         with urllib.request.urlopen(BASE + "/admin", timeout=15) as resp:
             page = resp.read().decode()
             assert resp.status == 200 and "Agent Chat — Admin" in page
+            assert "who can start a DM" in page and "pair-policy" in page
 
         _, au = req("GET", "/admin/audit", ADMIN, expect=200)
         ev = {(e["event"], e["detail"]) for e in au["events"]}

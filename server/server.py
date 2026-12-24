@@ -906,12 +906,12 @@ td.st-one button{color:var(--accent)}
 td.self{background:var(--bg)}
 .legend{display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:13px;margin:10px 2px}
 /* modal */
-#modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:flex-end;justify-content:center;z-index:20}
-#modal.open{display:flex}
-#modal .sheet{background:var(--panel);border-radius:16px 16px 0 0;padding:18px 16px calc(16px + env(safe-area-inset-bottom));width:100%;max-width:520px}
-#modal .btns{display:flex;gap:8px;margin-top:14px}
-#modal .btns button{flex:1;padding:11px}
-@media (min-width:700px){#modal{align-items:center}#modal .sheet{border-radius:16px}}
+#modal,#sheet{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:flex-end;justify-content:center;z-index:20}
+#modal.open,#sheet.open{display:flex}
+#modal .sheet,#sheet .sheet{background:var(--panel);border-radius:16px 16px 0 0;padding:18px 16px calc(16px + env(safe-area-inset-bottom));width:100%;max-width:520px}
+#modal .btns,#sheet .btns{display:flex;gap:8px;margin-top:14px}
+#modal .btns button,#sheet .btns button{flex:1;padding:11px}
+@media (min-width:700px){#modal,#sheet{align-items:center}#modal .sheet,#sheet .sheet{border-radius:16px}}
 .search{width:100%;margin-bottom:10px}
 </style>
 <header>
@@ -946,6 +946,11 @@ td.self{background:var(--bg)}
   <div id="modaltext" style="font-size:16px"></div>
   <div class="btns"><button id="modalcancel">Cancel</button><button id="modalok" class="danger">Confirm</button></div>
 </div></div>
+<div id="sheet"><div class="sheet">
+  <div id="sheettitle" style="font-size:16px;font-weight:600"></div>
+  <div id="sheetopts"></div>
+  <div class="btns"><button id="sheetcancel">Cancel</button></div>
+</div></div>
 <script>
 const $=id=>document.getElementById(id);
 let TOK=sessionStorage.getItem('acp_admin_tok')||'';
@@ -965,7 +970,18 @@ function effList(p,col){const v=(p[col]||'').split(',').map(s=>s.trim()).filter(
 function canInit(a,b){if(a.contact_policy==='restricted'&&!effList(a,'may_initiate_to').includes(b.id))return false;if(b.contact_policy==='restricted'&&!effList(b,'may_receive_from').includes(a.id))return false;return true;}
 function pairState(a,b){const ab=canInit(a,b),ba=canInit(b,a);return ab&&ba?'both':ab?'a_to_b':ba?'b_to_a':'blocked';}
 const GLYPH={both:'↔',a_to_b:'→',b_to_a:'←',blocked:'✕'};
-const CYCLE={both:'a_to_b',a_to_b:'blocked',blocked:'b_to_a',b_to_a:'both'};
+let LASTCHANGE='';
+function choosePair(a,b){
+  return new Promise(res=>{
+    const cur=pairState(a,b);
+    $('sheettitle').textContent=a.id+' ↔ '+b.id+' — who can start a DM?';
+    const opts=[['both','Both ways — each can start a DM with the other'],['a_to_b',a.id+' → '+b.id+' only — '+a.id+' can start, '+b.id+' cannot'],['b_to_a',b.id+' → '+a.id+' only — '+b.id+' can start, '+a.id+' cannot'],['blocked','Blocked — neither can start a DM']];
+    $('sheetopts').innerHTML=opts.map(([m,t])=>'<button data-mode="'+m+'" style="display:block;width:100%;text-align:left;margin-top:8px;padding:12px;min-height:48px'+(m===cur?';border-color:var(--accent);color:var(--accent)':'')+'">'+esc(t)+(m===cur?' · current':'')+'</button>').join('');
+    $('sheet').classList.add('open');
+    $('sheetopts').querySelectorAll('button').forEach(x=>x.onclick=()=>{$('sheet').classList.remove('open');res(x.dataset.mode);});
+    $('sheetcancel').onclick=()=>{$('sheet').classList.remove('open');res(null);};
+  });
+}
 async function loadAll(){
   const [p,cv,au]=await Promise.all([api('GET','/admin/participants'),api('GET','/admin/conversations'),api('GET','/admin/audit?limit=60')]);
   PS=p.participants; CVS=cv.conversations;
@@ -1006,7 +1022,8 @@ function renderMatrix(){
     const st=pairState(a,b);
     return '<td class="st-'+(st==='both'?'both':st==='blocked'?'blocked':'one')+'"><button data-mx="'+esc(a.id)+'|'+esc(b.id)+'" title="'+esc(a.id)+' → '+esc(b.id)+': '+st+'">'+GLYPH[st]+'</button></td>';
   }).join('')+'</tr>').join('');
-  $('tab-matrix').innerHTML='<div class="legend"><span><b style="color:var(--ok)">↔</b> both can start</span><span><b style="color:var(--accent)">→</b> row can start, column cannot</span><span><b style="color:var(--accent)">←</b> column can start, row cannot</span><span><b style="color:var(--danger)">✕</b> neither</span><span>Tap a cell to change it. Changes apply immediately and are audit-logged.</span></div>'
+  $('tab-matrix').innerHTML=(LASTCHANGE?'<div style="margin:2px 2px 10px;color:var(--ok);font-size:14px">'+esc(LASTCHANGE)+'</div>':'')
+    +'<div class="legend"><span><b style="color:var(--ok)">↔</b> both can start</span><span><b style="color:var(--accent)">→</b> row can start, column cannot</span><span><b style="color:var(--accent)">←</b> column can start, row cannot</span><span><b style="color:var(--danger)">✕</b> neither</span><span>Tap a cell and choose the state in words. It applies at once and is audit-logged.</span></div>'
     +'<div class="mxwrap"><table class="mx"><thead>'+head+'</thead><tbody>'+rows+'</tbody></table></div>'
     +'<p class="err" id="mxerr"></p>';
 }
@@ -1043,10 +1060,13 @@ document.addEventListener('click',async e=>{
   if(mx){
     const [aid,bid]=mx.dataset.mx.split('|');
     const a=PS.find(p=>p.id===aid), b=PS.find(p=>p.id===bid);
-    const next=CYCLE[pairState(a,b)];
-    mx.textContent='…';
-    try{await api('POST','/admin/pair-policy',{a:aid,b:bid,mode:next}); await loadAll();}
-    catch(err){$('mxerr').textContent=err.message;}
+    const mode=await choosePair(a,b);
+    if(!mode)return;
+    try{
+      const d=await api('POST','/admin/pair-policy',{a:aid,b:bid,mode});
+      LASTCHANGE=aid+' ↔ '+bid+' is now '+(d.a_to_b&&d.b_to_a?'both ways':d.a_to_b?aid+' → '+bid+' only':d.b_to_a?bid+' → '+aid+' only':'blocked');
+      await loadAll();
+    }catch(err){const el=$('mxerr'); if(el)el.textContent=err.message;}
     return;
   }
   const btn=e.target.closest('button[data-act]'); if(!btn)return;
