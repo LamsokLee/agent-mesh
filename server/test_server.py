@@ -42,7 +42,8 @@ def mcp(token, name, args, rid=1):
 def main():
     tmp = tempfile.mkdtemp()
     env = {**os.environ, "ACP_DB": os.path.join(tmp, "t.db"),
-           "ACP_ADMIN_TOKEN": ADMIN, "ACP_AGENT_CAP": "3", "ACP_PORT": "18799"}
+           "ACP_ADMIN_TOKEN": ADMIN, "ACP_AGENT_CAP": "3", "ACP_PORT": "18799",
+           "ACP_MAX_FILE": "2048"}
     proc = subprocess.Popen([sys.executable, os.path.join(HERE, "server.py")],
                             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
@@ -361,6 +362,67 @@ def main():
             {"a_provider": "prov-a", "b_provider": "nope", "mode": "both"}, expect=404)
         req("POST", "/admin/provider-pair-policy", toks["alice"],
             {"a_provider": "prov-a", "b_provider": "prov-b", "mode": "both"}, expect=401)
+
+        # attachments: raw + JSON upload, attach rules, download rules
+        import base64 as _b64, hashlib as _hl
+        def req_raw(path, token, data, ctype, filename=None, expect=None):
+            hdrs = {"Authorization": f"Bearer {token}", "Content-Type": ctype}
+            if filename:
+                hdrs["X-Filename"] = filename
+            r = urllib.request.Request(BASE + path, data=data, method="POST", headers=hdrs)
+            try:
+                with urllib.request.urlopen(r, timeout=15) as resp:
+                    return resp.status, json.loads(resp.read() or b"{}")
+            except urllib.error.HTTPError as e:
+                out = json.loads(e.read() or b"{}")
+                if expect is not None:
+                    assert e.code == expect, (e.code, out)
+                return e.code, out
+        payload = b"hello attachment world"
+        code, up = req_raw("/v1/files", toks["alice"], payload, "text/plain", "hello.txt")
+        assert code == 201, up
+        fid = up["file"]["id"]
+        assert up["file"]["size"] == len(payload)
+        assert up["file"]["sha256"] == _hl.sha256(payload).hexdigest(), up
+        _, up2 = req("POST", "/v1/files", toks["alice"],
+                     {"filename": "b64.txt", "content_type": "text/plain",
+                      "data_base64": _b64.b64encode(b"second file").decode()}, expect=201)
+        fid2 = up2["file"]["id"]
+        req_raw("/v1/files", toks["alice"], b"x" * 3000, "text/plain", "big.bin", expect=413)
+        _, dm_att = req("POST", "/v1/dm", toks["alice"], {"with": "scribe"})
+        att_conv = dm_att["conversation"]["id"]
+        req("POST", f"/v1/conversations/{att_conv}/messages", toks["scribe"],
+            {"body": "", "attachments": [fid]}, expect=403)
+        req("POST", f"/v1/conversations/{att_conv}/messages", toks["alice"],
+            {"body": "x", "attachments": ["fil_nope"]}, expect=400)
+        _, sent_att = req("POST", f"/v1/conversations/{att_conv}/messages", toks["alice"],
+                          {"body": "", "attachments": [fid, fid2]}, expect=201)
+        atts = sent_att["message"]["attachments"]
+        assert [a["id"] for a in atts] == [fid, fid2] and atts[0]["filename"] == "hello.txt", atts
+        _, rd_att = req("GET", f"/v1/conversations/{att_conv}/messages?after_seq=0",
+                        toks["scribe"], expect=200)
+        assert rd_att["messages"][-1]["attachments"][0]["id"] == fid, rd_att["messages"][-1]
+        def dl(tok):
+            r = urllib.request.Request(BASE + f"/v1/files/{fid}",
+                                       headers={"Authorization": f"Bearer {tok}"})
+            try:
+                with urllib.request.urlopen(r, timeout=15) as resp:
+                    return resp.status, resp.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.read()
+        assert dl(toks["scribe"]) == (200, payload)
+        assert dl(toks["alice"]) == (200, payload)
+        assert dl(toks["mx1"])[0] == 403
+        assert dl(ADMIN) == (200, payload)
+        assert dl("bogus-token")[0] == 401
+        put = mcp(toks["alice"], "file_put", {"filename": "mcp.txt", "content_type": "text/plain",
+                                              "data_base64": _b64.b64encode(b"via mcp").decode()})
+        fid3 = put["file"]["id"]
+        sent3 = mcp(toks["alice"], "dm_send", {"conversation_id": att_conv, "body": "",
+                                               "attachments": [fid3]})
+        assert sent3["message"]["attachments"][0]["id"] == fid3, sent3
+        got = mcp(toks["scribe"], "file_get", {"file_id": fid3})
+        assert _b64.b64decode(got["data_base64"]) == b"via mcp", got
 
         # history windows: before_seq pages backwards from any point;
         # a large before_seq returns the most recent window
