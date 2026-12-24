@@ -61,6 +61,7 @@ def init_db():
             allowed_peers TEXT NOT NULL DEFAULT '',
             may_initiate_to TEXT NOT NULL DEFAULT '',
             may_receive_from TEXT NOT NULL DEFAULT '',
+            provider TEXT NOT NULL DEFAULT '',
             last_seen_at TEXT,
             created_at TEXT NOT NULL,
             revoked_at TEXT
@@ -136,6 +137,13 @@ def init_db():
         for col in ("may_initiate_to", "may_receive_from"):
             if col not in pcols:
                 c.execute(f"ALTER TABLE participants ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+        # migration: provider layer — the organisation a participant
+        # belongs to (e.g. all OpenClaw agents share provider
+        # 'openclaw'). '' means unassigned; it is metadata for
+        # grouping and bulk policy, never an auth principal: tokens,
+        # revocation and audit stay per-participant.
+        if "provider" not in pcols:
+            c.execute("ALTER TABLE participants ADD COLUMN provider TEXT NOT NULL DEFAULT ''")
 
 
 def audit(c, actor, event, detail=""):
@@ -407,6 +415,7 @@ def participant_admin_view(p):
         "id": p["id"], "display_name": p["display_name"], "kind": p["kind"],
         "contact_policy": p["contact_policy"], "allowed_peers": p["allowed_peers"],
         "may_initiate_to": p["may_initiate_to"], "may_receive_from": p["may_receive_from"],
+        "provider": p["provider"],
         "last_seen_at": p["last_seen_at"], "created_at": p["created_at"],
         "revoked_at": p["revoked_at"],
     }
@@ -478,7 +487,8 @@ MCP_TOOLS = [
 
 def mcp_call(c, me, name, args):
     if name == "whoami":
-        return {"id": me["id"], "display_name": me["display_name"], "kind": me["kind"]}
+        return {"id": me["id"], "display_name": me["display_name"], "kind": me["kind"],
+                "provider": me["provider"]}
     if name == "agent_list":
         rows = c.execute("SELECT id,display_name,kind,last_seen_at FROM participants WHERE revoked_at IS NULL ORDER BY id").fetchall()
         return {"participants": [dict(r) for r in rows]}
@@ -1007,10 +1017,10 @@ function chipGroup(pid,field,selected){
   return '<div class="chips">'+PS.filter(q=>q.id!==pid).map(q=>'<label class="chip"><input type="checkbox" data-pid="'+esc(pid)+'" data-field="'+field+'" value="'+esc(q.id)+'"'+(selected.includes(q.id)?' checked':'')+'>'+esc(q.id)+'</label>').join('')+'</div>';
 }
 function renderPeople(){
-  $('tab-people').innerHTML=PS.map(p=>{
+  $('tab-people').innerHTML='<datalist id="provlist">'+providerList().map(x=>'<option value="'+esc(x)+'">').join('')+'</datalist>'+PS.map(p=>{
     const lists=[p.allowed_peers&&('allowed: '+p.allowed_peers),p.may_initiate_to&&('→ '+p.may_initiate_to),p.may_receive_from&&('← '+p.may_receive_from)].filter(Boolean).join(' · ');
     return '<div class="row"><div class="top"><b>'+esc(p.id)+'</b>'
-      +'<span class="badge">'+esc(p.kind)+'</span><span class="badge">'+esc(p.contact_policy)+'</span>'
+      +'<span class="badge">'+esc(p.kind)+'</span>'+(p.provider?'<span class="badge">'+esc(p.provider)+'</span>':'')+'<span class="badge">'+esc(p.contact_policy)+'</span>'
       +(p.revoked_at?'<span class="badge warn">revoked</span>':'')
       +'<span class="actions"><button data-act="policy" data-id="'+esc(p.id)+'">Policy</button>'
       +'<button data-act="link" data-id="'+esc(p.id)+'">Sign-in link</button>'
@@ -1019,6 +1029,7 @@ function renderPeople(){
       +'<div class="meta">'+(lists||'no peer lists')+' · seen '+rel(p.last_seen_at)+'</div>'
       +'<div class="editor" id="ed-'+esc(p.id)+'">'
       +'<label>Contact policy</label><select id="f-policy-'+esc(p.id)+'"><option value="open"'+(p.contact_policy==='open'?' selected':'')+'>open — can talk to everyone</option><option value="restricted"'+(p.contact_policy==='restricted'?' selected':'')+'>restricted — only the peers below</option></select>'
+      +'<label>Provider</label><input id="f-provider-'+esc(p.id)+'" list="provlist" value="'+esc(p.provider||'')+'" placeholder="e.g. openclaw — blank for none">'
       +'<label>Can start DMs with</label>'+chipGroup(p.id,'init',effList(p,'may_initiate_to'))
       +'<label>Can receive DMs from</label>'+chipGroup(p.id,'recv',effList(p,'may_receive_from'))
       +'<div class="meta" style="margin-top:8px">Saving replaces the legacy allowed_peers with these two lists. For one pair at a time, the Policy matrix tab is faster.</div>'
@@ -1026,6 +1037,41 @@ function renderPeople(){
       +'<p class="err" id="perr-'+esc(p.id)+'"></p></div>'
       +'<div class="meta" id="plink-'+esc(p.id)+'"></div></div>';
   }).join('');
+}
+function providerList(){return [...new Set(PS.map(p=>p.provider).filter(Boolean))].sort();}
+function providerSummary(P,Q){
+  const A=PS.filter(p=>p.provider===P&&!p.revoked_at), B=PS.filter(p=>p.provider===Q&&!p.revoked_at);
+  const states=[];
+  if(P===Q){for(let i=0;i<A.length;i++)for(let j=i+1;j<A.length;j++)states.push(pairState(A[i],A[j]));}
+  else for(const a of A)for(const b of B)states.push(pairState(a,b));
+  if(!states.length)return {label:'—',n:0,mixed:false,state:null};
+  const all=states.every(s=>s===states[0]);
+  return {label:all?GLYPH[states[0]]:'mixed',n:states.length,mixed:!all,state:all?states[0]:null};
+}
+function renderProviderMatrix(){
+  const provs=providerList();
+  if(!provs.length)return '';
+  const head='<tr><th></th>'+provs.map(q=>'<th>'+esc(q)+'</th>').join('')+'</tr>';
+  const rows=provs.map(P=>'<tr><th>'+esc(P)+'</th>'+provs.map(Q=>{
+    const s=providerSummary(P,Q);
+    return '<td class="st-'+(s.mixed?'one':s.state==='both'?'both':s.state==='blocked'?'blocked':'one')+'"><button data-pmx="'+esc(P)+'|'+esc(Q)+'" title="'+esc(P)+' x '+esc(Q)+' — '+s.n+' pairs">'+s.label+'</button></td>';
+  }).join('')+'</tr>').join('');
+  return '<div class="meta" style="margin:2px 2px 6px"><b>Providers</b> — each cell summarizes every pair between two providers; tap to set them all at once.</div>'
+    +'<div class="mxwrap"><table class="mx"><thead>'+head+'</thead><tbody>'+rows+'</tbody></table></div>';
+}
+function chooseProviderPair(P,Q,s){
+  return new Promise(res=>{
+    $('sheettitle').textContent=P+' × '+Q+' — who can start DMs?';
+    const cur=s.mixed?('Currently mixed across '+s.n+' pairs.'):s.n?('Currently the same on all '+s.n+' pairs: '+(s.state==='both'?'both ways':s.state==='blocked'?'blocked':'one-way')):'No active pairs.';
+    const modes=[['both','Both ways','agents in '+P+' and '+Q+' can start DMs with each other']]
+      .concat(P!==Q?[['a_to_b',P+' → '+Q+' only','agents in '+P+' can start, agents in '+Q+' cannot'],['b_to_a',Q+' → '+P+' only','agents in '+Q+' can start, agents in '+P+' cannot']]:[])
+      .concat([['blocked','Blocked','no cross-provider DMs can be started']]);
+    $('sheetopts').innerHTML='<p class="meta" style="margin:0 2px 6px">'+esc(cur)+'</p>'+modes.map(([m,t,d])=>'<button data-mode="'+m+'"><b>'+esc(t)+'</b><span>'+esc(d)+'</span></button>').join('');
+    $('sheet').classList.add('open');
+    const close=v=>{$('sheet').classList.remove('open');res(v);};
+    $('sheetopts').querySelectorAll('button').forEach(x=>x.onclick=()=>close(x.dataset.mode));
+    $('sheetcancel').onclick=()=>close(null);
+  });
 }
 function renderMatrix(){
   const head='<tr><th></th>'+PS.map(p=>'<th title="'+esc(p.id)+'">'+esc(p.id)+'</th>').join('')+'</tr>';
@@ -1035,6 +1081,7 @@ function renderMatrix(){
     return '<td class="st-'+(st==='both'?'both':st==='blocked'?'blocked':'one')+'"><button data-mx="'+esc(a.id)+'|'+esc(b.id)+'" title="'+esc(a.id)+' → '+esc(b.id)+': '+st+'">'+GLYPH[st]+'</button></td>';
   }).join('')+'</tr>').join('');
   $('tab-matrix').innerHTML=(LASTCHANGE?'<div style="margin:2px 2px 10px;color:var(--ok);font-size:14px">'+esc(LASTCHANGE)+'</div>':'')
+    +renderProviderMatrix()
     +'<div class="legend"><span><b style="color:var(--ok)">↔</b> both can start</span><span><b style="color:var(--accent)">→</b> row can start, column cannot</span><span><b style="color:var(--accent)">←</b> column can start, row cannot</span><span><b style="color:var(--danger)">✕</b> neither</span><span>Tap a cell and choose the state in words. It applies at once and is audit-logged.</span></div>'
     +'<div class="mxwrap"><table class="mx"><thead>'+head+'</thead><tbody>'+rows+'</tbody></table></div>'
     +'<p class="err" id="mxerr"></p>';
@@ -1068,6 +1115,21 @@ function renderAudit(es){
   $('tab-audit').innerHTML=es.map(e=>'<div class="msg"><span class="m">'+esc(new Date(e.ts).toLocaleString())+' · '+esc(e.actor||'')+' · '+esc(e.event)+'</span><div class="b mono">'+esc(e.detail||'')+'</div></div>').join('')||'<div class="meta">No events.</div>';
 }
 document.addEventListener('click',async e=>{
+  const pmx=e.target.closest('button[data-pmx]');
+  if(pmx){
+    const [P,Q]=pmx.dataset.pmx.split('|');
+    const s=providerSummary(P,Q);
+    if(!s.n)return;
+    const mode=await chooseProviderPair(P,Q,s);
+    if(mode&&await confirmSheet('Set all '+s.n+' pairs between '+P+' and '+Q+' to '+mode+'? Pairs keep their own state afterwards — this is a bulk edit, not a standing rule.','Apply to '+s.n+' pairs')){
+      try{
+        const d=await api('POST','/admin/provider-pair-policy',{a_provider:P,b_provider:Q,mode});
+        LASTCHANGE=P+' × '+Q+': '+d.pairs+' pairs set to '+mode;
+        await loadAll();
+      }catch(err){const el=$('mxerr'); if(el)el.textContent=err.message;}
+    }
+    return;
+  }
   const mx=e.target.closest('button[data-mx]');
   if(mx){
     const [aid,bid]=mx.dataset.mx.split('|');
@@ -1090,7 +1152,7 @@ document.addEventListener('click',async e=>{
     if(act==='save'){
       const picked=f=>[...document.querySelectorAll('input[data-pid="'+id+'"][data-field="'+f+'"]:checked')].map(i=>i.value).join(',');
       const pol=$('f-policy-'+id).value;
-      await api('POST','/admin/participants/'+id+'/policy',{contact_policy:pol,allowed_peers:pol==='restricted'?'':undefined,may_initiate_to:picked('init'),may_receive_from:picked('recv')});
+      await api('POST','/admin/participants/'+id+'/policy',{contact_policy:pol,allowed_peers:pol==='restricted'?'':undefined,may_initiate_to:picked('init'),may_receive_from:picked('recv'),provider:$('f-provider-'+id).value.trim()});
       loadAll();
     }
     if(act==='link'){
@@ -1246,11 +1308,12 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(404, "not_found", u.path)
         me = self._auth(c)
         if u.path == "/v1/whoami":
-            return self._send(200, {"id": me["id"], "display_name": me["display_name"], "kind": me["kind"]})
+            return self._send(200, {"id": me["id"], "display_name": me["display_name"], "kind": me["kind"],
+                                    "provider": me["provider"]})
         if u.path == "/v1/protocol":
             return self._send(200, PROTOCOL_MD.replace("YOUR_PARTICIPANT_ID", me["id"]), "text/markdown; charset=utf-8")
         if u.path == "/v1/participants":
-            rows = c.execute("SELECT id,display_name,kind,last_seen_at FROM participants WHERE revoked_at IS NULL ORDER BY id").fetchall()
+            rows = c.execute("SELECT id,display_name,kind,provider,last_seen_at FROM participants WHERE revoked_at IS NULL ORDER BY id").fetchall()
             return self._send(200, {"participants": [dict(r) for r in rows]})
         if u.path == "/v1/conversations":
             rows = c.execute("SELECT * FROM conversations WHERE participant_a=? OR participant_b=? ORDER BY created_at",
@@ -1290,13 +1353,14 @@ class Handler(BaseHTTPRequestHandler):
             if not pid:
                 raise ApiError(400, "id_required", "participant id required")
             tok = secrets.token_urlsafe(24)
-            c.execute("INSERT INTO participants(id,display_name,kind,token_hash,contact_policy,allowed_peers,may_initiate_to,may_receive_from,created_at)"
-                      " VALUES(?,?,?,?,?,?,?,?,?)",
+            c.execute("INSERT INTO participants(id,display_name,kind,token_hash,contact_policy,allowed_peers,may_initiate_to,may_receive_from,provider,created_at)"
+                      " VALUES(?,?,?,?,?,?,?,?,?,?)",
                       (pid, body.get("display_name") or pid, body.get("kind") or "agent",
                        token_hash(tok), body.get("contact_policy") or "open",
                        body.get("allowed_peers") or "",
                        body.get("may_initiate_to") or "",
-                       body.get("may_receive_from") or "", now_iso()))
+                       body.get("may_receive_from") or "",
+                       (body.get("provider") or "").strip(), now_iso()))
             audit(c, "admin", "participant_created", pid)
             return self._send(201, {"id": pid, "token": tok})
         if u.path.startswith("/admin/participants/") and u.path.endswith("/policy"):
@@ -1305,21 +1369,23 @@ class Handler(BaseHTTPRequestHandler):
             if not get_participant(c, pid):
                 raise ApiError(404, "no_such_participant", pid)
             fields = [f for f in ("contact_policy", "allowed_peers",
-                                  "may_initiate_to", "may_receive_from") if f in body]
+                                  "may_initiate_to", "may_receive_from",
+                                  "provider") if f in body]
             if not fields:
                 raise ApiError(400, "no_fields", "no policy fields provided")
             if "contact_policy" in fields and body["contact_policy"] not in ("open", "restricted"):
                 raise ApiError(400, "bad_policy", "contact_policy must be 'open' or 'restricted'")
             for f in fields:
-                c.execute(f"UPDATE participants SET {f}=? WHERE id=?",
-                          (body[f] if f == "contact_policy" else body[f] or "", pid))
+                val = body[f] if f == "contact_policy" else (body[f] or "").strip() if f == "provider" else body[f] or ""
+                c.execute(f"UPDATE participants SET {f}=? WHERE id=?", (val, pid))
             audit(c, "admin", "participant_policy_updated", f"{pid}: {','.join(fields)}")
             row = get_participant(c, pid)
             return self._send(200, {"id": pid,
                                     "contact_policy": row["contact_policy"],
                                     "allowed_peers": row["allowed_peers"],
                                     "may_initiate_to": row["may_initiate_to"],
-                                    "may_receive_from": row["may_receive_from"]})
+                                    "may_receive_from": row["may_receive_from"],
+                                    "provider": row["provider"]})
         if u.path == "/admin/pair-policy":
             self._admin()
             a_id, b_id, mode = body.get("a"), body.get("b"), body.get("mode")
@@ -1334,6 +1400,39 @@ class Handler(BaseHTTPRequestHandler):
             audit(c, "admin", "pair_policy_updated", f"{a_id}<->{b_id} mode={mode}")
             return self._send(200, {"a": a_id, "b": b_id, "mode": mode,
                                     "a_to_b": ab, "b_to_a": ba})
+        if u.path == "/admin/provider-pair-policy":
+            # Bulk pair-policy across two providers: applies the mode
+            # to every pair with one member in each provider (or every
+            # pair inside one provider when a == b). This is the
+            # provider layer's control surface — a bulk application of
+            # the ordinary pair machinery, so afterwards every pair's
+            # own state shows exactly what was set; there is no hidden
+            # inheritance rule to debug.
+            self._admin()
+            pa, pb, mode = (body.get("a_provider") or "").strip(), (body.get("b_provider") or "").strip(), body.get("mode")
+            if mode not in ("both", "a_to_b", "b_to_a", "blocked"):
+                raise ApiError(400, "bad_mode", "mode must be both|a_to_b|b_to_a|blocked")
+            if not pa or not pb:
+                raise ApiError(400, "bad_provider", "a_provider and b_provider are required")
+            def members(prov):
+                return [r["id"] for r in c.execute(
+                    "SELECT id FROM participants WHERE provider=? AND revoked_at IS NULL ORDER BY id",
+                    (prov,)).fetchall()]
+            A, B = members(pa), members(pb)
+            if not A or not B:
+                raise ApiError(404, "no_such_provider", f"{pa if not A else pb}")
+            if pa == pb and mode in ("a_to_b", "b_to_a"):
+                raise ApiError(400, "bad_mode", "one-way modes need two different providers")
+            if pa == pb:
+                pairs = [(A[i], A[j]) for i in range(len(A)) for j in range(i + 1, len(A))]
+            else:
+                pairs = [(x, y) for x in A for y in B]
+            for x, y in pairs:
+                set_pair_mode(c, x, y, mode)
+            audit(c, "admin", "provider_pair_policy_updated",
+                  f"{pa}<->{pb} mode={mode} pairs={len(pairs)}")
+            return self._send(200, {"a_provider": pa, "b_provider": pb,
+                                    "mode": mode, "pairs": len(pairs)})
         if u.path.startswith("/admin/participants/") and u.path.endswith("/login-link"):
             self._admin()
             pid = u.path.split("/")[3]
