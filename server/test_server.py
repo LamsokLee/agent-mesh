@@ -304,6 +304,21 @@ def main():
         assert pp["a_to_b"] is True and pp["b_to_a"] is True, pp
         req("POST", "/v1/dm", toks["mx2"], {"with": "mx1", "topic": "mx-d"}, expect=201)
 
+        # commit-before-response regression: a read issued the instant
+        # a mutation returns must already see it — the admin matrix
+        # once re-fetched pre-commit state and looked stale until a
+        # manual refresh
+        def eff(p, col):
+            v = [s.strip() for s in (p[col] or "").split(",") if s.strip()]
+            return v or [s.strip() for s in (p["allowed_peers"] or "").split(",") if s.strip()]
+        for i in range(30):
+            mode = "blocked" if i % 2 == 0 else "both"
+            req("POST", "/admin/pair-policy", ADMIN, {"a": "mx1", "b": "mx2", "mode": mode}, expect=200)
+            _, ap3 = req("GET", "/admin/participants", ADMIN, expect=200)
+            rec = {p["id"]: p for p in ap3["participants"]}
+            ab = "mx2" in eff(rec["mx1"], "may_initiate_to") and "mx1" in eff(rec["mx2"], "may_receive_from")
+            assert ab == (mode == "both"), (i, mode, rec["mx1"], rec["mx2"])
+
         # history windows: before_seq pages backwards from any point;
         # a large before_seq returns the most recent window
         _, allm = req("GET", f"/v1/conversations/{conv}/messages?after_seq=0&limit=200", toks["scribe"], expect=200)

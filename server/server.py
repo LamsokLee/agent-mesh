@@ -957,7 +957,7 @@ let TOK=sessionStorage.getItem('acp_admin_tok')||'';
 let PS=[], CVS=[], TAB='people', CURCONV=null, CURAFTER=0;
 const esc=s=>String(s??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 async function api(method,path,body){
-  const r=await fetch(path,{method,headers:{'Authorization':'Bearer '+TOK,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+  const r=await fetch(path,{method,cache:'no-store',headers:{'Authorization':'Bearer '+TOK,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
   const d=await r.json().catch(()=>({}));
   if(r.status===401){signOut();throw new Error('admin token rejected');}
   if(!r.ok)throw new Error((d.error&&d.error.message)||('HTTP '+r.status));
@@ -971,6 +971,18 @@ function canInit(a,b){if(a.contact_policy==='restricted'&&!effList(a,'may_initia
 function pairState(a,b){const ab=canInit(a,b),ba=canInit(b,a);return ab&&ba?'both':ab?'a_to_b':ba?'b_to_a':'blocked';}
 const GLYPH={both:'↔',a_to_b:'→',b_to_a:'←',blocked:'✕'};
 let LASTCHANGE='';
+function paintPair(aid,bid,ab,ba){
+  // paint both matrix cells straight from the server's recomputed
+  // directions in the pair-policy response, before the full reload
+  // reconciles — the confirmation never waits on a second fetch
+  const fwd=ab&&ba?'both':ab?'a_to_b':ba?'b_to_a':'blocked';
+  const rev=ab&&ba?'both':ba?'a_to_b':ab?'b_to_a':'blocked';
+  for(const [sel,st] of [['button[data-mx="'+aid+'|'+bid+'"]',fwd],['button[data-mx="'+bid+'|'+aid+'"]',rev]]){
+    const btn=document.querySelector(sel); if(!btn)continue;
+    btn.textContent=GLYPH[st];
+    btn.closest('td').className='st-'+(st==='both'?'both':st==='blocked'?'blocked':'one');
+  }
+}
 function choosePair(a,b){
   return new Promise(res=>{
     const cur=pairState(a,b);
@@ -1065,6 +1077,7 @@ document.addEventListener('click',async e=>{
     try{
       const d=await api('POST','/admin/pair-policy',{a:aid,b:bid,mode});
       LASTCHANGE=aid+' ↔ '+bid+' is now '+(d.a_to_b&&d.b_to_a?'both ways':d.a_to_b?aid+' → '+bid+' only':d.b_to_a?bid+' → '+aid+' only':'blocked');
+      paintPair(aid,bid,d.a_to_b,d.b_to_a);
       await loadAll();
     }catch(err){const el=$('mxerr'); if(el)el.textContent=err.message;}
     return;
@@ -1110,6 +1123,16 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, status, obj, ctype="application/json"):
+        # Commit before responding: handlers run inside the request's
+        # transaction, and a client that acts on this response at once
+        # (e.g. the admin page re-fetching state after a mutation) must
+        # never read the pre-commit snapshot on its next request. This
+        # exact race bit the sign-in link exchange in Dec 2026 and the
+        # policy matrix refresh after it.
+        pending = getattr(self, "_pending_commit", None)
+        if pending is not None:
+            self._pending_commit = None
+            pending.commit()
         data = obj if isinstance(obj, (bytes, str)) else json.dumps(obj)
         if isinstance(data, str):
             data = data.encode()
@@ -1146,21 +1169,31 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(401, "bad_admin_token", "admin token required")
 
     def do_GET(self):
+        self._pending_commit = None
         try:
             with db() as c:
+                self._pending_commit = c
                 self._get(c)
+                self._pending_commit = None
         except ApiError as e:
+            self._pending_commit = None
             self._send(e.status, {"error": {"code": e.code, "message": e.message}})
         except Exception as e:  # noqa
+            self._pending_commit = None
             self._send(500, {"error": {"code": "internal", "message": str(e)}})
 
     def do_POST(self):
+        self._pending_commit = None
         try:
             with _lock, db() as c:
+                self._pending_commit = c
                 self._post(c)
+                self._pending_commit = None
         except ApiError as e:
+            self._pending_commit = None
             self._send(e.status, {"error": {"code": e.code, "message": e.message}})
         except Exception as e:  # noqa
+            self._pending_commit = None
             self._send(500, {"error": {"code": "internal", "message": str(e)}})
 
     def _get(self, c):
