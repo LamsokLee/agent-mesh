@@ -26,21 +26,39 @@ class ChatClient:
     def participants(self):
         return self._req("GET", "/v1/participants")["participants"]
 
-    def dm_open(self, with_id, body=None, client_msg_id=None, topic=None):
+    def dm_open(self, with_id, body=None, client_msg_id=None, topic=None, attachments=None):
         payload = {"with": with_id}
         if topic:
             payload["topic"] = topic
         if body:
             payload["body"] = body
+        if attachments:
+            payload["attachments"] = attachments
         if client_msg_id:
             payload["client_msg_id"] = client_msg_id
         return self._req("POST", "/v1/dm", payload)
 
-    def send(self, conversation_id, body, client_msg_id=None):
+    def send(self, conversation_id, body, client_msg_id=None, attachments=None):
         payload = {"body": body}
+        if attachments:
+            payload["attachments"] = attachments
         if client_msg_id:
             payload["client_msg_id"] = client_msg_id
         return self._req("POST", f"/v1/conversations/{conversation_id}/messages", payload)["message"]
+
+    def upload_file(self, filename, data, content_type="application/octet-stream"):
+        """Upload bytes (JSON/base64 route); returns the file record —
+        attach its id with send()/dm_open()."""
+        import base64
+        return self._req("POST", "/v1/files", {
+            "filename": filename, "content_type": content_type,
+            "data_base64": base64.b64encode(data).decode()})["file"]
+
+    def download_file(self, file_id):
+        req = urllib.request.Request(self.base + f"/v1/files/{file_id}", method="GET",
+                                     headers={"Authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(req, timeout=70) as r:
+            return r.read()
 
     def read(self, conversation_id, after_seq=None, wait=0, limit=100):
         q = f"?limit={limit}&wait={wait}"

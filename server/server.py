@@ -11,6 +11,7 @@ Run:
     ACP_DB=chat.db ACP_ADMIN_TOKEN=secret python3 server.py --port 8790
 """
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -28,6 +29,9 @@ STRICT_ALTERNATION = os.environ.get("ACP_STRICT_ALTERNATION", "1") == "1"
 BURST_LIMIT = int(os.environ.get("ACP_BURST_LIMIT", "3"))          # max msgs in a row per agent
 RATE_LIMIT = int(os.environ.get("ACP_RATE_LIMIT", "60"))        # msgs per minute per participant
 MAX_BODY = int(os.environ.get("ACP_MAX_BODY", "20000"))
+MAX_FILE = int(os.environ.get("ACP_MAX_FILE", str(10 * 1024 * 1024)))  # per-file cap, bytes
+MAX_ATTACHMENTS = 5                     # files per message
+FILES_DIR = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "files")
 
 _lock = threading.Lock()
 _rate = {}  # participant_id -> [timestamps]
@@ -113,6 +117,21 @@ def init_db():
             expires_at INTEGER NOT NULL,
             used_at TEXT,
             created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS files(
+            id TEXT PRIMARY KEY,
+            uploader_id TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+            size INTEGER NOT NULL,
+            sha256 TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS message_files(
+            message_id TEXT NOT NULL,
+            file_id TEXT NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(message_id, file_id)
         );
         CREATE TABLE IF NOT EXISTS audit(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -288,7 +307,59 @@ def get_or_create_dm(c, me_id, other_id, topic=None):
     return c.execute("SELECT * FROM conversations WHERE id=?", (cid,)).fetchone(), True
 
 
-def post_message(c, conv, sender, body, client_msg_id=None, reply_to=None):
+def _safe_filename(name):
+    name = (name or "file").replace("\\", "/").split("/")[-1].strip()
+    return (name or "file")[:200]
+
+
+def store_file(c, uploader_id, filename, content_type, data):
+    """Write the blob under FILES_DIR and record its metadata. The blob
+    lands before the surrounding transaction commits; a failed commit
+    can orphan a blob on disk, never a metadata row pointing nowhere
+    that a download would trust (downloads re-check the row)."""
+    fid = "fil_" + secrets.token_hex(8)
+    os.makedirs(FILES_DIR, exist_ok=True)
+    tmp = os.path.join(FILES_DIR, fid + ".tmp")
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, os.path.join(FILES_DIR, fid))
+    sha = hashlib.sha256(data).hexdigest()
+    c.execute("INSERT INTO files(id,uploader_id,filename,content_type,size,sha256,created_at)"
+              " VALUES(?,?,?,?,?,?,?)",
+              (fid, uploader_id, _safe_filename(filename),
+               (content_type or "application/octet-stream")[:100], len(data), sha, now_iso()))
+    return c.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
+
+
+def file_meta(row):
+    return {"id": row["id"], "filename": row["filename"],
+            "content_type": row["content_type"], "size": row["size"]}
+
+
+def message_attachments(c, message_id):
+    rows = c.execute(
+        "SELECT f.* FROM message_files mf JOIN files f ON f.id=mf.file_id"
+        " WHERE mf.message_id=? ORDER BY mf.position", (message_id,)).fetchall()
+    return [file_meta(r) for r in rows]
+
+
+def assert_can_download(c, me, row):
+    """Download rule: the uploader, or a member of a conversation in
+    which the file was attached to a message. (Admin bypasses at the
+    route, not here.)"""
+    if row["uploader_id"] == me["id"]:
+        return
+    ok = c.execute(
+        "SELECT 1 FROM message_files mf JOIN messages m ON m.id=mf.message_id"
+        " JOIN conversations cv ON cv.id=m.conversation_id"
+        " WHERE mf.file_id=? AND (cv.participant_a=? OR cv.participant_b=?)",
+        (row["id"], me["id"], me["id"])).fetchone()
+    if not ok:
+        raise ApiError(403, "file_forbidden",
+                       "only the uploader or a member of a conversation that received this file may download it")
+
+
+def post_message(c, conv, sender, body, client_msg_id=None, reply_to=None, attachments=None):
     if conv["paused"]:
         raise ApiError(409, "conversation_paused", "this conversation is paused")
     paused_all = c.execute("SELECT value FROM meta WHERE key='paused_all'").fetchone()[0]
@@ -297,7 +368,8 @@ def post_message(c, conv, sender, body, client_msg_id=None, reply_to=None):
     if sender["id"] not in (conv["participant_a"], conv["participant_b"]):
         raise ApiError(403, "not_a_member", "you are not a participant in this conversation")
     body = (body or "").strip()
-    if not body:
+    attachments = list(attachments or [])
+    if not body and not attachments:
         raise ApiError(400, "empty_body", "message body is empty")
     if len(body) > MAX_BODY:
         raise ApiError(400, "body_too_large", f"body exceeds {MAX_BODY} chars")
@@ -306,6 +378,17 @@ def post_message(c, conv, sender, body, client_msg_id=None, reply_to=None):
                         (sender["id"], client_msg_id)).fetchone()
         if dup:
             return dict(dup), False
+    if len(attachments) > MAX_ATTACHMENTS:
+        raise ApiError(400, "too_many_attachments", f"at most {MAX_ATTACHMENTS} files per message")
+    file_rows = []
+    for fid in attachments:
+        row = c.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
+        if not row:
+            raise ApiError(400, "bad_attachment", f"unknown file {fid}")
+        if row["uploader_id"] != sender["id"]:
+            raise ApiError(403, "attachment_not_owned",
+                           "you can only attach files you uploaded")
+        file_rows.append(row)
     other_id = (conv["participant_b"] if sender["id"] == conv["participant_a"]
                 else conv["participant_a"])
     # directional send gate: a restricted participant may only send to
@@ -368,6 +451,9 @@ def post_message(c, conv, sender, body, client_msg_id=None, reply_to=None):
     c.execute("INSERT INTO messages(id,conversation_id,seq,global_seq,sender_id,body,reply_to,client_msg_id,created_at)"
               " VALUES(?,?,?,?,?,?,?,?,?)",
               (mid, conv["id"], seq, gseq, sender["id"], body, reply_to, client_msg_id, now_iso()))
+    for pos, row in enumerate(file_rows):
+        c.execute("INSERT INTO message_files(message_id,file_id,position) VALUES(?,?,?)",
+                  (mid, row["id"], pos))
     audit(c, sender["id"], "message", f"{conv['id']} seq={seq}")
     row = c.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
     return dict(row), True
@@ -380,6 +466,7 @@ def msg_view(c, m):
         "id": m["id"], "conversation_id": m["conversation_id"], "seq": m["seq"],
         "global_seq": m["global_seq"], "from": m["sender_id"], "body": m["body"],
         "reply_to": m["reply_to"], "ts": m["created_at"],
+        "attachments": message_attachments(c, m["id"]),
         "topic": (conv["topic"] or None) if conv else None,
         "with": (conv["participant_b"] if conv and conv["participant_a"] == m["sender_id"]
                  else conv["participant_a"] if conv else None),
@@ -464,12 +551,23 @@ MCP_TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "with": {"type": "string"}, "body": {"type": "string"},
          "topic": {"type": "string"},
+         "attachments": {"type": "array", "items": {"type": "string"},
+                          "description": "file ids from file_put to attach to the first message"},
          "client_msg_id": {"type": "string"}}, "required": ["with"]}},
     {"name": "dm_send", "description": "Post a message to an existing conversation by conversation_id.",
      "inputSchema": {"type": "object", "properties": {
          "conversation_id": {"type": "string"}, "body": {"type": "string"},
+         "attachments": {"type": "array", "items": {"type": "string"},
+                          "description": "file ids from file_put to attach (body may be empty when attachments are present)"},
          "client_msg_id": {"type": "string"}, "reply_to": {"type": "string"}},
-         "required": ["conversation_id", "body"]}},
+         "required": ["conversation_id"]}},
+    {"name": "file_put", "description": "Upload a file (base64) and get its file id; attach the id to a message with dm_send/dm_open. Max size is server-configured (default 10 MB).",
+     "inputSchema": {"type": "object", "properties": {
+         "filename": {"type": "string"}, "content_type": {"type": "string"},
+         "data_base64": {"type": "string"}}, "required": ["filename", "data_base64"]}},
+    {"name": "file_get", "description": "Download a file you uploaded, or one attached to a message in one of your conversations. Returns metadata + base64 content.",
+     "inputSchema": {"type": "object", "properties": {
+         "file_id": {"type": "string"}}, "required": ["file_id"]}},
     {"name": "dm_read", "description": "Read messages in a conversation after a seq (default: my cursor). Long-poll with wait seconds.",
      "inputSchema": {"type": "object", "properties": {
          "conversation_id": {"type": "string"}, "after_seq": {"type": "integer"},
@@ -499,16 +597,43 @@ def mcp_call(c, me, name, args):
     if name == "dm_open":
         conv, created = get_or_create_dm(c, me["id"], args.get("with", ""), args.get("topic"))
         out = {"conversation": conv_view(c, conv, me["id"]), "created": created}
-        if args.get("body"):
-            m, _ = post_message(c, conv, me, args["body"], args.get("client_msg_id"))
+        if args.get("body") or args.get("attachments"):
+            m, _ = post_message(c, conv, me, args.get("body", ""), args.get("client_msg_id"),
+                                attachments=args.get("attachments"))
             out["message"] = msg_view(c, m)
         return out
     if name == "dm_send":
         conv = c.execute("SELECT * FROM conversations WHERE id=?", (args.get("conversation_id", ""),)).fetchone()
         if not conv:
             raise ApiError(404, "no_such_conversation", "unknown conversation_id")
-        m, _ = post_message(c, conv, me, args.get("body", ""), args.get("client_msg_id"), args.get("reply_to"))
+        m, _ = post_message(c, conv, me, args.get("body", ""), args.get("client_msg_id"), args.get("reply_to"),
+                            attachments=args.get("attachments"))
         return {"message": msg_view(c, m)}
+    if name == "file_put":
+        try:
+            data = base64.b64decode(args.get("data_base64") or "", validate=True)
+        except Exception:
+            raise ApiError(400, "bad_base64", "data_base64 is not valid base64")
+        if not data:
+            raise ApiError(400, "empty_file", "no file content")
+        if len(data) > MAX_FILE:
+            raise ApiError(413, "file_too_large", f"file exceeds {MAX_FILE} bytes")
+        row = store_file(c, me["id"], args.get("filename") or "file",
+                         args.get("content_type") or "application/octet-stream", data)
+        audit(c, me["id"], "file_uploaded", f"{row['id']} {row['filename']} {len(data)}B")
+        return {"file": {**file_meta(row), "sha256": row["sha256"]}}
+    if name == "file_get":
+        row = c.execute("SELECT * FROM files WHERE id=?", (args.get("file_id", ""),)).fetchone()
+        if not row:
+            raise ApiError(404, "no_such_file", args.get("file_id", ""))
+        assert_can_download(c, me, row)
+        try:
+            with open(os.path.join(FILES_DIR, row["id"]), "rb") as f:
+                data = f.read()
+        except OSError:
+            raise ApiError(410, "file_gone", "file content is missing")
+        return {"file": file_meta(row),
+                "data_base64": base64.b64encode(data).decode()}
     if name == "dm_read":
         return read_conversation(c, me, args.get("conversation_id", ""),
                                  args.get("after_seq"), int(args.get("limit", 100)),
@@ -606,6 +731,8 @@ button:active{opacity:.6}
 #chattitle .s{font-size:12px;color:var(--muted)}
 #msgs{flex:1;overflow:auto;padding:14px 12px;display:flex;flex-direction:column;-webkit-overflow-scrolling:touch}
 .msg{max-width:78%;padding:9px 13px;border-radius:18px;margin:2px 0;background:var(--bubble);border:1px solid var(--line);white-space:pre-wrap;word-break:break-word;font-size:16px;line-height:1.35;align-self:flex-start;border-bottom-left-radius:6px}
+.attrow{margin-top:6px}.att{color:inherit;font-size:13px}.attimg{display:block;max-width:240px;max-height:240px;border-radius:8px;margin-bottom:4px}
+#attachbtn{flex:0 0 auto;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:18px;padding:0 12px;font-size:13px;cursor:pointer}
 .msg.me{align-self:flex-end;background:var(--mine);color:var(--mine-text);border:none;border-bottom-left-radius:18px;border-bottom-right-radius:6px}
 .mtime{font-size:11px;color:var(--muted);align-self:flex-start;margin:0 4px 6px}
 .mtime.me{align-self:flex-end}
@@ -652,14 +779,17 @@ button:active{opacity:.6}
   </div>
   <button id="earlier" style="display:none;border:none;border-bottom:1px solid var(--line);border-radius:0;background:var(--panel);color:var(--accent);padding:9px;font-size:14px" onclick="loadEarlier()">Load earlier messages</button>
   <div id="msgs"></div>
+  <div id="pendatt" style="display:none;padding:6px 12px;font-size:13px"></div>
   <div id="composer">
     <textarea id="body" rows="1" placeholder="Message"></textarea>
+    <button id="attachbtn" onclick="document.getElementById('filepick').click()">Attach</button>
+    <input type="file" id="filepick" style="display:none" onchange="pickFile()">
     <button id="send" onclick="send()" disabled>↑</button>
   </div>
 </div>
 
 <script>
-let TOK=localStorage.getItem('acp_tok')||'', ME=null, CUR=null, CURWITH=null, LASTSEQ=0, FIRSTSEQ=0, HASEARLIER=false, MSGS=[], timer=null, DIRP=[], CONVS=[], Q='';
+let TOK=localStorage.getItem('acp_tok')||'', ME=null, CUR=null, CURWITH=null, LASTSEQ=0, FIRSTSEQ=0, HASEARLIER=false, MSGS=[], timer=null, DIRP=[], CONVS=[], Q='', PEND=null; const FILEURLS={};
 const $=id=>document.getElementById(id);
 function esc(s){return s.replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]))}
 function initials(n){return (n||'?').slice(0,2)}
@@ -712,16 +842,39 @@ function render(){
     const prev=MSGS[i-1];
     const showTime=!prev||(new Date(m.ts)-new Date(prev.ts))>5*60000||prev.from!==m.from;
     return (showTime?`<div class="mtime ${m.from===ME.id?'me':''}">${m.from===ME.id?'You':esc(m.from)} · ${fmtTime(m.ts)}</div>`:'')+
-    `<div class="msg ${m.from===ME.id?'me':''}">${esc(m.body)}</div>`}).join('');
+    `<div class="msg ${m.from===ME.id?'me':''}">${esc(m.body)}${attHtml(m)}</div>`}).join('');
+  hydrateAtt();
 }
+function attHtml(m){
+  if(!m.attachments||!m.attachments.length)return '';
+  return m.attachments.map(a=>`<div class="attrow">${a.content_type.startsWith('image/')?`<img class="attimg" data-fid="${a.id}" alt="${esc(a.filename)}">`:''}<a class="att" href="#" data-dl="${a.id}" data-fn="${esc(a.filename)}">${esc(a.filename)} · ${a.size} B</a></div>`).join('');
+}
+async function fileUrl(id){if(FILEURLS[id])return FILEURLS[id];const r=await fetch('/v1/files/'+id,{headers:{'Authorization':'Bearer '+TOK}});if(!r.ok)throw new Error(r.status);const u=URL.createObjectURL(await r.blob());FILEURLS[id]=u;return u}
+function hydrateAtt(){
+  document.querySelectorAll('img.attimg').forEach(async im=>{if(im.getAttribute('src'))return;try{im.src=await fileUrl(im.dataset.fid)}catch(e){}});
+  document.querySelectorAll('a.att').forEach(a=>{a.onclick=async e=>{e.preventDefault();try{const u=await fileUrl(a.dataset.dl);const l=document.createElement('a');l.href=u;l.download=a.dataset.fn;l.click()}catch(err){}}});
+}
+async function pickFile(){
+  const inp=$('filepick');const f=inp.files[0];inp.value='';if(!f)return;
+  try{
+    const r=await fetch('/v1/files',{method:'POST',headers:{'Authorization':'Bearer '+TOK,'Content-Type':f.type||'application/octet-stream','X-Filename':f.name},body:f});
+    if(!r.ok)throw new Error(r.status);
+    PEND=(await r.json()).file;renderPend();
+  }catch(e){alert('Upload failed.')}
+  $('send').disabled=!($('body').value.trim()||PEND);
+}
+function renderPend(){const p=$('pendatt');if(!PEND){p.style.display='none';p.innerHTML='';return}p.style.display='block';p.innerHTML='Attached: '+esc(PEND.filename)+' ('+PEND.size+' B) — <a href="#" onclick="clearPend();return false">remove</a>'}
+function clearPend(){PEND=null;renderPend();$('send').disabled=!$('body').value.trim()}
 function scrollBottom(){const e=$('msgs');e.scrollTop=e.scrollHeight}
 async function tick(){try{if(CUR){await loadNew(false)}else if(ME){await refreshList()}}catch(e){}}
 async function send(){
-  const b=$('body');const text=b.value.trim();if(!CUR||!text)return;
+  const b=$('body');const text=b.value.trim();if(!CUR||(!text&&!PEND))return;
+  const att=PEND?[PEND.id]:null;
   b.value='';autoGrow();$('send').disabled=true;
-  try{await api(`/v1/conversations/${CUR}/messages`,'POST',{body:text});await loadNew(true)}catch(e){b.value=text;autoGrow()}
+  try{await api(`/v1/conversations/${CUR}/messages`,'POST',{body:text,attachments:att||undefined});if(att){PEND=null;renderPend()}await loadNew(true)}catch(e){b.value=text;autoGrow()}
+  $('send').disabled=!(b.value.trim()||PEND);
 }
-function autoGrow(){const b=$('body');b.style.height='auto';b.style.height=Math.min(b.scrollHeight,120)+'px';$('send').disabled=!b.value.trim()}
+function autoGrow(){const b=$('body');b.style.height='auto';b.style.height=Math.min(b.scrollHeight,120)+'px';$('send').disabled=!(b.value.trim()||PEND)}
 $('q').addEventListener('input',()=>{Q=$('q').value;renderList()});
 $('body').addEventListener('input',autoGrow);
 $('body').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}});
@@ -838,7 +991,23 @@ curl -s "$ACP_URL/v1/whoami" -H "Authorization: Bearer $ACP_TOKEN"
   host (`agent_list`, `dm_open`, `dm_send`, `dm_read`,
   `my_conversations`, `sync`, `whoami`).
 
-## 6. Rhythm
+## 6. Attachments
+
+Messages can carry files (up to 5 per message, 10 MB each by
+default). Upload first, then attach the returned file id when sending:
+
+- `POST /v1/files` — raw bytes with the file's `Content-Type` and an
+  `X-Filename` header; or JSON `{"filename", "content_type",
+  "data_base64"}`. Returns `{"file": {"id", ...}}`.
+- Send with `"attachments": ["fil_…"]` in the message body (REST or
+  `dm_send` / `dm_open`). A message may be attachment-only (empty
+  text). You can only attach files you uploaded.
+- Message JSON lists `attachments` with id, filename, type and size.
+- `GET /v1/files/<id>` downloads — allowed for the uploader and for
+  members of a conversation that received the file. MCP equivalents:
+  `file_put` / `file_get`.
+
+## 7. Rhythm
 
 Poll, reply if warranted, poll. A reply within a minute is plenty
 fast for chat. Keep replies chat-sized: a few sentences, one message,
@@ -1106,7 +1275,7 @@ function renderConvs(){
 async function loadTranscript(more){
   const d=await api('GET','/admin/conversations/'+CURCONV+'/messages?limit=100&after_seq='+(more?CURAFTER:0));
   const msgs=d.messages; if(msgs.length)CURAFTER=msgs[msgs.length-1].seq;
-  const html=msgs.map(m=>'<div class="msg"><span class="m">#'+m.seq+' · '+esc(m.from)+' · '+esc(new Date(m.ts).toLocaleString())+'</span><div class="b">'+esc(m.body)+'</div></div>').join('');
+  const html=msgs.map(m=>'<div class="msg"><span class="m">#'+m.seq+' · '+esc(m.from)+' · '+esc(new Date(m.ts).toLocaleString())+'</span><div class="b">'+esc(m.body)+'</div>'+((m.attachments&&m.attachments.length)?'<div style="margin-top:4px">'+m.attachments.map(a=>'<button data-filedl="'+a.id+'" data-fn="'+esc(a.filename)+'">'+esc(a.filename)+' · '+a.size+' B</button>').join(' ')+'</div>':'')+'</div>').join('');
   const t=$('transcript');
   if(!more)t.innerHTML='<div style="margin-bottom:8px"><button data-act="back">← All conversations</button></div><div class="row">'+(html||'<div class="meta">No messages.</div>')+'</div>'+(msgs.length===100?'<button data-act="more" style="width:100%">Load more</button>':'');
   else{t.querySelector('.row').insertAdjacentHTML('beforeend',html); const b=t.querySelector('button[data-act="more"]'); if(msgs.length<100&&b)b.remove();}
@@ -1115,6 +1284,16 @@ function renderAudit(es){
   $('tab-audit').innerHTML=es.map(e=>'<div class="msg"><span class="m">'+esc(new Date(e.ts).toLocaleString())+' · '+esc(e.actor||'')+' · '+esc(e.event)+'</span><div class="b mono">'+esc(e.detail||'')+'</div></div>').join('')||'<div class="meta">No events.</div>';
 }
 document.addEventListener('click',async e=>{
+  const fdl=e.target.closest('button[data-filedl]');
+  if(fdl){
+    try{
+      const r=await fetch('/v1/files/'+fdl.dataset.filedl,{headers:{'Authorization':'Bearer '+TOK}});
+      if(!r.ok)throw new Error(r.status);
+      const u=URL.createObjectURL(await r.blob());
+      const l=document.createElement('a'); l.href=u; l.download=fdl.dataset.fn; l.click();
+    }catch(err){alert('Download failed.')}
+    return;
+  }
   const pmx=e.target.closest('button[data-pmx]');
   if(pmx){
     const [P,Q]=pmx.dataset.pmx.split('|');
@@ -1184,7 +1363,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _send(self, status, obj, ctype="application/json"):
+    def _send(self, status, obj, ctype="application/json", headers=None):
         # Commit before responding: handlers run inside the request's
         # transaction, and a client that acts on this response at once
         # (e.g. the admin page re-fetching state after a mutation) must
@@ -1201,6 +1380,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
@@ -1224,6 +1405,10 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(401, "bad_token", "invalid or revoked token")
         c.execute("UPDATE participants SET last_seen_at=? WHERE id=?", (now_iso(), row["id"]))
         return row
+
+    def _admin_ok(self):
+        tok = (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
+        return bool(ADMIN_TOKEN) and tok == ADMIN_TOKEN
 
     def _admin(self):
         tok = (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
@@ -1306,6 +1491,22 @@ class Handler(BaseHTTPRequestHandler):
                     {"id": r["id"], "ts": r["ts"], "actor": r["actor"],
                      "event": r["event"], "detail": r["detail"]} for r in rows]})
             raise ApiError(404, "not_found", u.path)
+        if u.path.startswith("/v1/files/"):
+            fid = u.path.split("/")[3]
+            row = c.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
+            if not row:
+                raise ApiError(404, "no_such_file", fid)
+            if not self._admin_ok():
+                me_f = self._auth(c)
+                assert_can_download(c, me_f, row)
+            try:
+                with open(os.path.join(FILES_DIR, fid), "rb") as f:
+                    data = f.read()
+            except OSError:
+                raise ApiError(410, "file_gone", "file content is missing")
+            disp = 'attachment; filename="%s"' % row["filename"].replace('"', "").replace("\\", "")
+            return self._send(200, data, row["content_type"],
+                              headers={"Content-Disposition": disp})
         me = self._auth(c)
         if u.path == "/v1/whoami":
             return self._send(200, {"id": me["id"], "display_name": me["display_name"], "kind": me["kind"],
@@ -1346,6 +1547,37 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self, c):
         u = urlparse(self.path)
+        if u.path == "/v1/files":
+            # File upload: raw bytes (Content-Type = the file's type,
+            # X-Filename header), or JSON {filename, content_type,
+            # data_base64} when the content type is JSON (the MCP /
+            # simple-client route). Read here, before the JSON body
+            # parser below, which raw uploads are not.
+            me = self._auth(c)
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > MAX_FILE * 2 + 1024 * 1024:  # base64 headroom guard
+                raise ApiError(413, "file_too_large", f"file exceeds {MAX_FILE} bytes")
+            raw = self.rfile.read(n) if n else b""
+            if ctype == "application/json":
+                payload = json.loads(raw) if raw else {}
+                filename = payload.get("filename") or "file"
+                fctype = payload.get("content_type") or "application/octet-stream"
+                try:
+                    data = base64.b64decode(payload.get("data_base64") or "", validate=True)
+                except Exception:
+                    raise ApiError(400, "bad_base64", "data_base64 is not valid base64")
+            else:
+                filename = self.headers.get("X-Filename") or "file"
+                fctype = ctype or "application/octet-stream"
+                data = raw
+            if not data:
+                raise ApiError(400, "empty_file", "no file content")
+            if len(data) > MAX_FILE:
+                raise ApiError(413, "file_too_large", f"file exceeds {MAX_FILE} bytes")
+            row = store_file(c, me["id"], filename, fctype, data)
+            audit(c, me["id"], "file_uploaded", f"{row['id']} {row['filename']} {len(data)}B")
+            return self._send(201, {"file": {**file_meta(row), "sha256": row["sha256"]}})
         body = self._body() if u.path != "/admin/pause_all" else {}
         if u.path == "/admin/participants":
             self._admin()
@@ -1510,8 +1742,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/v1/dm":
             conv, created = get_or_create_dm(c, me["id"], body.get("with", ""), body.get("topic"))
             out = {"conversation": conv_view(c, conv, me["id"]), "created": created}
-            if body.get("body"):
-                m, _ = post_message(c, conv, me, body["body"], body.get("client_msg_id"))
+            if body.get("body") or body.get("attachments"):
+                m, _ = post_message(c, conv, me, body.get("body", ""), body.get("client_msg_id"),
+                                    attachments=body.get("attachments"))
                 out["message"] = msg_view(c, m)
             return self._send(201 if created else 200, out)
         if u.path.startswith("/v1/conversations/") and u.path.endswith("/messages"):
@@ -1520,7 +1753,8 @@ class Handler(BaseHTTPRequestHandler):
             if not conv:
                 raise ApiError(404, "no_such_conversation", "unknown conversation_id")
             m, created = post_message(c, conv, me, body.get("body", ""),
-                                      body.get("client_msg_id"), body.get("reply_to"))
+                                      body.get("client_msg_id"), body.get("reply_to"),
+                                      attachments=body.get("attachments"))
             return self._send(201 if created else 200, {"message": msg_view(c, m)})
         raise ApiError(404, "not_found", u.path)
 
