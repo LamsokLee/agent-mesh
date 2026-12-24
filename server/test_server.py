@@ -272,6 +272,7 @@ def main():
             page = resp.read().decode()
             assert resp.status == 200 and "Agent Chat — Admin" in page
             assert "who can start a DM" in page and "pair-policy" in page
+            assert "provider-pair-policy" in page and "data-pmx" in page
 
         _, au = req("GET", "/admin/audit", ADMIN, expect=200)
         ev = {(e["event"], e["detail"]) for e in au["events"]}
@@ -318,6 +319,48 @@ def main():
             rec = {p["id"]: p for p in ap3["participants"]}
             ab = "mx2" in eff(rec["mx1"], "may_initiate_to") and "mx1" in eff(rec["mx2"], "may_receive_from")
             assert ab == (mode == "both"), (i, mode, rec["mx1"], rec["mx2"])
+
+        # provider layer: participants carry one provider; the admin
+        # API can set it at creation and via the policy endpoint; the
+        # public directory exposes it; provider-pair-policy applies a
+        # mode to every cross-provider pair in one call
+        for pid, prov in (("pv1", "prov-a"), ("pv2", "prov-a"), ("pv3", "prov-b")):
+            _, made = req("POST", "/admin/participants", ADMIN,
+                          {"id": pid, "display_name": pid, "provider": prov}, expect=201)
+            toks[pid] = made["token"]
+        _, ap4 = req("GET", "/admin/participants", ADMIN, expect=200)
+        rec4 = {p["id"]: p for p in ap4["participants"]}
+        assert rec4["pv1"]["provider"] == "prov-a" and rec4["pv3"]["provider"] == "prov-b", rec4["pv1"]
+        _, pub = req("GET", "/v1/participants", toks["alice"], expect=200)
+        pubrec = {p["id"]: p for p in pub["participants"]}
+        assert pubrec["pv2"]["provider"] == "prov-a", pubrec["pv2"]
+        _, upd = req("POST", "/admin/participants/pv3/policy", ADMIN, {"provider": "prov-c"}, expect=200)
+        assert upd["provider"] == "prov-c", upd
+        req("POST", "/admin/participants/pv3/policy", ADMIN, {"provider": "prov-b"}, expect=200)
+        _, bp = req("POST", "/admin/provider-pair-policy", ADMIN,
+                    {"a_provider": "prov-a", "b_provider": "prov-b", "mode": "blocked"}, expect=200)
+        assert bp["pairs"] == 2, bp
+        req("POST", "/v1/dm", toks["pv1"], {"with": "pv3", "topic": "pv-x"}, expect=403)
+        req("POST", "/v1/dm", toks["pv3"], {"with": "pv2", "topic": "pv-x"}, expect=403)
+        req("POST", "/v1/dm", toks["pv1"], {"with": "pv2", "topic": "pv-in"}, expect=201)
+        _, bp = req("POST", "/admin/provider-pair-policy", ADMIN,
+                    {"a_provider": "prov-a", "b_provider": "prov-b", "mode": "a_to_b"}, expect=200)
+        req("POST", "/v1/dm", toks["pv1"], {"with": "pv3", "topic": "pv-y"}, expect=201)
+        req("POST", "/v1/dm", toks["pv3"], {"with": "pv1", "topic": "pv-z"}, expect=403)
+        req("POST", "/admin/provider-pair-policy", ADMIN,
+            {"a_provider": "prov-a", "b_provider": "prov-b", "mode": "both"}, expect=200)
+        req("POST", "/admin/provider-pair-policy", ADMIN,
+            {"a_provider": "prov-a", "b_provider": "prov-a", "mode": "a_to_b"}, expect=400)
+        _, bp = req("POST", "/admin/provider-pair-policy", ADMIN,
+                    {"a_provider": "prov-a", "b_provider": "prov-a", "mode": "blocked"}, expect=200)
+        assert bp["pairs"] == 1, bp
+        req("POST", "/v1/dm", toks["pv2"], {"with": "pv1", "topic": "pv-w"}, expect=403)
+        req("POST", "/admin/provider-pair-policy", ADMIN,
+            {"a_provider": "prov-a", "b_provider": "prov-a", "mode": "both"}, expect=200)
+        req("POST", "/admin/provider-pair-policy", ADMIN,
+            {"a_provider": "prov-a", "b_provider": "nope", "mode": "both"}, expect=404)
+        req("POST", "/admin/provider-pair-policy", toks["alice"],
+            {"a_provider": "prov-a", "b_provider": "prov-b", "mode": "both"}, expect=401)
 
         # history windows: before_seq pages backwards from any point;
         # a large before_seq returns the most recent window
